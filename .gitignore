@@ -1,0 +1,32 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+backend/*.db
+backend/*.sqlite3
+
+*.db
+*.sqlite3
+
+# Local databases and backups
+*.dump
+*.backup
+*.bak
+*.sql
+*.sqlite
+*.sqlite3
+*.db
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# Private key files
+*.pem
+*.key

@@ -1,0 +1,534 @@
+import secrets
+from decimal import Decimal
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
+from sqlalchemy import func, or_, select, text
+from sqlalchemy.orm import Session, joinedload
+
+from app.auth import (CSRF_COOKIE, clear_session, csrf_cookie_options, csrf_token, get_current_user,
+                      hash_password, issue_session, require_admin, require_csrf, verify_password)
+from app.core.config import get_settings
+from app.db.session import get_db
+from app.email_service import notify_contact_admin, notify_order_status
+from app.models import (Cart, CartItem, Category, ContactMessage, EmailNotification, Order, OrderItem, OrderStatus,
+                        PaymentStatus, Product, ProductVariant, Review, ReviewStatus, Role, User)
+from app.reservations import release_order_reservation
+from app.security import public_route_limit
+from app.schemas import (CartItemAdd, CartItemUpdate, CartLineOut, CartOut, CategoryInput, CategoryOut,
+                         ContactCreate, ContactOut, ContactStatusInput, LoginInput, OrderOut,
+                         OrderStatusInput, PageProducts, ProductInput, ProductOut, ReviewCreate,
+                         ReviewOut, ReviewStatusInput, ShippingInput, AuthOut, UserCreate, UserOut)
+
+router = APIRouter(prefix="/api")
+admin_router = APIRouter(prefix="/admin", dependencies=[Depends(require_admin)])
+ZERO = Decimal("0.00")
+FREE_DELIVERY_AT = Decimal("499.00")
+DELIVERY_CHARGE = Decimal("40.00")
+BLOCKED_CATEGORIES = {"grains", "farm essentials", "farm-essentials", "organic"}
+
+
+def _safe_category(value: str) -> str:
+    if value.strip().casefold() in BLOCKED_CATEGORIES:
+        raise HTTPException(status_code=422, detail="This category is not supported")
+    return value
+
+
+def _make_product(db: Session, payload: ProductInput) -> Product:
+    _safe_category(payload.category)
+    data = payload.model_dump(exclude={"variants"})
+    product = Product(**data)
+    db.add(product)
+    db.flush()
+    variants = payload.variants or [{"weight": "Standard", "price": payload.price, "stock": payload.stock, "active": True}]
+    for variant in variants:
+        db.add(ProductVariant(product_id=product.id, **(variant.model_dump() if hasattr(variant, "model_dump") else variant)))
+    db.commit()
+    db.refresh(product)
+    return product
+
+
+def _cart_for(db: Session, user: User) -> Cart:
+    cart = db.execute(select(Cart).where(Cart.user_id == user.id).options(joinedload(Cart.items))).unique().scalar_one_or_none()
+    if not cart:
+        cart = Cart(user_id=user.id)
+        db.add(cart)
+        db.commit()
+        db.refresh(cart)
+    return cart
+
+
+def _cart_output(cart: Cart) -> CartOut:
+    lines = []
+    subtotal = ZERO
+    for row in cart.items:
+        price = row.variant.price
+        line = price * row.quantity
+        subtotal += line
+        lines.append(CartLineOut(id=row.id, product_id=row.product_id, variant_id=row.variant_id,
+            product_name=row.product.name, slug=row.product.slug, image=row.product.image,
+            weight=row.variant.weight, quantity=row.quantity, price=price, subtotal=line, stock=row.variant.stock))
+    delivery = ZERO if subtotal == ZERO or subtotal >= FREE_DELIVERY_AT else DELIVERY_CHARGE
+    return CartOut(id=cart.id, items=lines, subtotal=subtotal, delivery_charge=delivery, total=subtotal + delivery)
+
+
+@router.get("/health")
+def health():
+    """Liveness only: confirms that the API process is responding."""
+    return {"status": "ok"}
+
+
+@router.get("/ready")
+def readiness(db: Session = Depends(get_db)):
+    """Readiness: confirm that the service can reach its configured database."""
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="Database is not ready") from exc
+    return {"status": "ready", "database": "available"}
+
+
+@router.get("/auth/csrf")
+def get_csrf_token(response: Response):
+    token = csrf_token()
+    response.set_cookie(CSRF_COOKIE, token, httponly=False, **csrf_cookie_options())
+    return {"csrf_token": token}
+
+
+@router.post("/auth/register", response_model=AuthOut, status_code=201,
+             dependencies=[Depends(public_route_limit("registration"))])
+def register(payload: UserCreate, response: Response, _: str = Depends(require_csrf), db: Session = Depends(get_db)):
+    email = payload.email.lower()
+    if db.scalar(select(User).where(User.email == email)):
+        raise HTTPException(status_code=409, detail="An account with this email already exists")
+    user = User(name=payload.name, email=email, phone=payload.phone, password_hash=hash_password(payload.password), role=Role.customer)
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    issue_session(response, user)
+    return AuthOut(user=user)
+
+
+@router.post("/auth/login", response_model=AuthOut, dependencies=[Depends(public_route_limit("login"))])
+def login(payload: LoginInput, response: Response, _: str = Depends(require_csrf), db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.email == payload.email.lower()))
+    if not user or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Email or password is incorrect", headers={"WWW-Authenticate": "Bearer"})
+    issue_session(response, user)
+    return AuthOut(user=user)
+
+
+@router.get("/auth/me", response_model=UserOut)
+def me(user: User = Depends(get_current_user)):
+    return user
+
+
+@router.get("/categories", response_model=list[CategoryOut])
+def categories(db: Session = Depends(get_db)):
+    return db.scalars(select(Category).where(Category.active.is_(True)).order_by(Category.name)).all()
+
+
+@router.get("/products", response_model=PageProducts)
+def products(q: str | None = None, category: str | None = None, min_price: Decimal | None = Query(default=None, ge=0),
+             max_price: Decimal | None = Query(default=None, ge=0), available: bool = False,
+             sort: str = "featured", page: int = Query(default=1, ge=1), page_size: int = Query(default=12, ge=1, le=100),
+             db: Session = Depends(get_db)):
+    stmt = select(Product).options(joinedload(Product.variants)).where(Product.active.is_(True))
+    if q:
+        like = f"%{q.strip()}%"
+        stmt = stmt.where(or_(Product.name.ilike(like), Product.description.ilike(like)))
+    if category:
+        stmt = stmt.where(Product.category == _safe_category(category))
+    if min_price is not None:
+        stmt = stmt.where(Product.price >= min_price)
+    if max_price is not None:
+        stmt = stmt.where(Product.price <= max_price)
+    if available:
+        stmt = stmt.where(Product.stock > 0)
+    sort_columns = {"price_asc": Product.price.asc(), "price_desc": Product.price.desc(), "name": Product.name.asc(), "newest": Product.created_at.desc()}
+    if sort in sort_columns:
+        stmt = stmt.order_by(sort_columns[sort])
+    else:
+        stmt = stmt.order_by(Product.name.asc())
+    total = db.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
+    rows = db.scalars(stmt.offset((page - 1) * page_size).limit(page_size)).unique().all()
+    return PageProducts(items=rows, total=total, page=page, page_size=page_size)
+
+
+@router.get("/products/slug/{slug}", response_model=ProductOut)
+def product_by_slug(slug: str, db: Session = Depends(get_db)):
+    product = db.execute(select(Product).options(joinedload(Product.variants)).where(Product.slug == slug, Product.active.is_(True))).unique().scalar_one_or_none()
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    return product
+
+
+@router.get("/products/{product_id}", response_model=ProductOut)
+def product_by_id(product_id: str, db: Session = Depends(get_db)):
+    product = db.execute(select(Product).options(joinedload(Product.variants)).where(Product.id == product_id, Product.active.is_(True))).unique().scalar_one_or_none()
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    return product
+
+
+@router.post("/auth/logout")
+def logout(response: Response, user: User = Depends(get_current_user)):
+    clear_session(response)
+    return {"detail": "Signed out"}
+
+
+@router.get("/cart", response_model=CartOut)
+def get_cart(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    cart = _cart_for(db, user)
+    cart = db.execute(select(Cart).where(Cart.id == cart.id).options(joinedload(Cart.items).joinedload(CartItem.product), joinedload(Cart.items).joinedload(CartItem.variant)).execution_options(populate_existing=True)).unique().scalar_one()
+    return _cart_output(cart)
+
+
+@router.post("/cart/items", response_model=CartOut)
+def add_cart_item(payload: CartItemAdd, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    variant = db.scalar(select(ProductVariant).options(joinedload(ProductVariant.product)).where(ProductVariant.id == payload.variant_id, ProductVariant.active.is_(True)))
+    if not variant or not variant.product.active or variant.product_id != payload.product_id:
+        raise HTTPException(status_code=404, detail="Available product variant not found")
+    cart = _cart_for(db, user)
+    row = db.scalar(select(CartItem).where(CartItem.cart_id == cart.id, CartItem.variant_id == variant.id))
+    quantity = (row.quantity if row else 0) + payload.quantity
+    if quantity > variant.stock:
+        raise HTTPException(status_code=409, detail="Requested quantity exceeds available stock")
+    if row:
+        row.quantity = quantity
+        row.price = variant.price
+    else:
+        db.add(CartItem(cart_id=cart.id, product_id=variant.product_id, variant_id=variant.id, quantity=quantity, price=variant.price))
+    db.commit()
+    return get_cart(user=user, db=db)
+
+
+@router.put("/cart/items/{item_id}", response_model=CartOut)
+def update_cart_item(item_id: str, payload: CartItemUpdate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    cart = _cart_for(db, user)
+    row = db.scalar(select(CartItem).where(CartItem.id == item_id, CartItem.cart_id == cart.id).options(joinedload(CartItem.variant)))
+    if not row:
+        raise HTTPException(status_code=404, detail="Cart item not found")
+    if payload.quantity > row.variant.stock:
+        raise HTTPException(status_code=409, detail="Requested quantity exceeds available stock")
+    row.quantity = payload.quantity
+    row.price = row.variant.price
+    db.commit()
+    return get_cart(user=user, db=db)
+
+
+@router.delete("/cart/items/{item_id}", response_model=CartOut)
+def remove_cart_item(item_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    cart = _cart_for(db, user)
+    row = db.scalar(select(CartItem).where(CartItem.id == item_id, CartItem.cart_id == cart.id))
+    if not row:
+        raise HTTPException(status_code=404, detail="Cart item not found")
+    db.delete(row)
+    db.commit()
+    return get_cart(user=user, db=db)
+
+
+@router.delete("/cart", response_model=CartOut)
+def clear_cart(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    cart = _cart_for(db, user)
+    for row in list(cart.items):
+        db.delete(row)
+    db.commit()
+    return get_cart(user=user, db=db)
+
+
+@router.post("/orders", response_model=OrderOut, status_code=201)
+def create_order(payload: ShippingInput, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    # Prevent legacy clients from creating unpaid orders outside the verified payment flow.
+    raise HTTPException(status_code=410, detail="Use the secure payment checkout to place an order")
+
+
+@router.get("/orders", response_model=list[OrderOut])
+def my_orders(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return db.scalars(select(Order).where(Order.user_id == user.id).options(joinedload(Order.items)).order_by(Order.created_at.desc())).unique().all()
+
+
+@router.get("/orders/{order_id}", response_model=OrderOut)
+def my_order(order_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    order = db.scalar(select(Order).where(Order.id == order_id, Order.user_id == user.id).options(joinedload(Order.items)))
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    return order
+
+
+@router.get("/products/{product_id}/reviews", response_model=list[ReviewOut])
+def product_reviews(product_id: str, db: Session = Depends(get_db)):
+    if not db.get(Product, product_id):
+        raise HTTPException(status_code=404, detail="Product not found")
+    return db.scalars(select(Review).where(Review.product_id == product_id, Review.status == ReviewStatus.approved).order_by(Review.created_at.desc())).all()
+
+
+@router.post("/products/{product_id}/reviews", response_model=ReviewOut, status_code=201)
+def create_review(product_id: str, payload: ReviewCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if not db.get(Product, product_id):
+        raise HTTPException(status_code=404, detail="Product not found")
+    completed_purchase = db.scalar(select(OrderItem.id).join(Order, OrderItem.order_id == Order.id).where(
+        Order.user_id == user.id,
+        OrderItem.product_id == product_id,
+        Order.payment_status == PaymentStatus.paid,
+        Order.order_status == OrderStatus.delivered,
+    ).limit(1))
+    if not completed_purchase:
+        raise HTTPException(status_code=403, detail="Reviews are available after a paid order has been delivered")
+    review = Review(user_id=user.id, product_id=product_id, rating=payload.rating, review=payload.review, status=ReviewStatus.pending)
+    db.add(review)
+    db.commit()
+    db.refresh(review)
+    return review
+
+
+@router.post("/contact", response_model=ContactOut, status_code=201,
+             dependencies=[Depends(public_route_limit("contact"))])
+def create_contact(payload: ContactCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    record = ContactMessage(**payload.model_dump())
+    db.add(record)
+    db.flush()
+    admin_email = get_settings().admin_notification_email
+    if admin_email:
+        db.add(EmailNotification(
+            dedupe_key=f"contact:{record.id}:admin-notification", recipient=admin_email,
+            notification_type="admin_contact_message", status="pending",
+        ))
+    db.commit()
+    db.refresh(record)
+    background_tasks.add_task(notify_contact_admin, record.id)
+    return record
+
+
+@admin_router.get("/dashboard")
+def dashboard(db: Session = Depends(get_db)):
+    return {"total_products": db.scalar(select(func.count(Product.id))) or 0,
+            "active_products": db.scalar(select(func.count(Product.id)).where(Product.active.is_(True))) or 0,
+            "total_customers": db.scalar(select(func.count(User.id)).where(User.role == Role.customer)) or 0,
+            "total_orders": db.scalar(select(func.count(Order.id))) or 0,
+            "pending_orders": db.scalar(select(func.count(Order.id)).where(Order.order_status == OrderStatus.pending)) or 0,
+            "completed_orders": db.scalar(select(func.count(Order.id)).where(Order.order_status == OrderStatus.delivered)) or 0,
+            "pending_reviews": db.scalar(select(func.count(Review.id)).where(Review.status == ReviewStatus.pending)) or 0,
+            "contact_messages": db.scalar(select(func.count(ContactMessage.id))) or 0,
+            "total_revenue": db.scalar(select(func.coalesce(func.sum(Order.total), 0)).where(Order.payment_status == PaymentStatus.paid)),
+            "low_stock_products": db.scalar(select(func.count(Product.id)).where(Product.stock <= get_settings().low_stock_threshold, Product.active.is_(True))) or 0}
+
+
+@admin_router.get("/products", response_model=list[ProductOut])
+def admin_products(db: Session = Depends(get_db)):
+    return db.scalars(select(Product).options(joinedload(Product.variants)).order_by(Product.name)).unique().all()
+
+
+@admin_router.get("/stock")
+def admin_stock(db: Session = Depends(get_db)):
+    rows = db.scalars(select(Product).where(Product.active.is_(True)).order_by(Product.stock, Product.name)).all()
+    return [{"product_id": p.id, "name": p.name, "category": p.category, "stock": p.stock,
+             "low_stock": p.stock <= get_settings().low_stock_threshold,
+             "variants": [{"variant_id": v.id, "weight": v.weight, "stock": v.stock, "active": v.active,
+                           "low_stock": v.stock <= get_settings().low_stock_threshold} for v in p.variants]} for p in rows]
+
+
+@admin_router.post("/products", response_model=ProductOut, status_code=201)
+def create_product(payload: ProductInput, db: Session = Depends(get_db)):
+    if db.scalar(select(Product.id).where(Product.slug == payload.slug)):
+        raise HTTPException(status_code=409, detail="A product with this slug already exists")
+    return _make_product(db, payload)
+
+
+@admin_router.put("/products/{product_id}", response_model=ProductOut)
+def update_product(product_id: str, payload: ProductInput, db: Session = Depends(get_db)):
+    product = db.get(Product, product_id)
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    _safe_category(payload.category)
+    if db.scalar(select(Product.id).where(Product.slug == payload.slug, Product.id != product_id)):
+        raise HTTPException(status_code=409, detail="A product with this slug already exists")
+    for key, value in payload.model_dump(exclude={"variants"}).items():
+        setattr(product, key, value)
+    if payload.variants:
+        existing = {v.weight: v for v in product.variants}
+        incoming_weights = set()
+        for variant_payload in payload.variants:
+            data = variant_payload.model_dump()
+            incoming_weights.add(data["weight"])
+            if data["weight"] in existing:
+                for key, value in data.items():
+                    setattr(existing[data["weight"]], key, value)
+            else:
+                db.add(ProductVariant(product_id=product.id, **data))
+        for weight, variant in existing.items():
+            if weight not in incoming_weights:
+                variant.active = False
+    db.commit()
+    return db.execute(select(Product).where(Product.id == product.id).options(joinedload(Product.variants))).unique().scalar_one()
+
+
+@admin_router.delete("/products/{product_id}", status_code=204)
+def delete_product(product_id: str, db: Session = Depends(get_db)):
+    product = db.get(Product, product_id)
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    product.active = False
+    db.commit()
+
+
+@admin_router.patch("/products/{product_id}/stock", response_model=ProductOut)
+def update_stock(product_id: str, stock: int = Query(ge=0), db: Session = Depends(get_db)):
+    product = db.get(Product, product_id)
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    product.stock = stock
+    variant = db.scalar(select(ProductVariant).where(ProductVariant.product_id == product.id, ProductVariant.active.is_(True)).order_by(ProductVariant.id))
+    if variant:
+        variant.stock = stock
+    db.commit()
+    return db.execute(select(Product).where(Product.id == product.id).options(joinedload(Product.variants))).unique().scalar_one()
+
+
+@admin_router.patch("/variants/{variant_id}/stock", response_model=ProductOut)
+def update_variant_stock(variant_id: str, stock: int = Query(ge=0), db: Session = Depends(get_db)):
+    variant = db.scalar(select(ProductVariant).where(ProductVariant.id == variant_id).options(joinedload(ProductVariant.product)))
+    if not variant:
+        raise HTTPException(status_code=404, detail="Product variant not found")
+    variant.stock = stock
+    active_stock = db.scalar(select(func.coalesce(func.sum(ProductVariant.stock), 0)).where(
+        ProductVariant.product_id == variant.product_id, ProductVariant.active.is_(True)))
+    variant.product.stock = int(active_stock or 0)
+    db.commit()
+    return db.execute(select(Product).where(Product.id == variant.product_id).options(joinedload(Product.variants))).unique().scalar_one()
+
+
+@admin_router.get("/categories", response_model=list[CategoryOut])
+def admin_categories(db: Session = Depends(get_db)):
+    return db.scalars(select(Category).order_by(Category.name)).all()
+
+
+@admin_router.post("/categories", response_model=CategoryOut, status_code=201)
+def create_category(payload: CategoryInput, db: Session = Depends(get_db)):
+    _safe_category(payload.name)
+    if db.scalar(select(Category.id).where(or_(Category.slug == payload.slug, Category.name == payload.name))):
+        raise HTTPException(status_code=409, detail="Category name or slug already exists")
+    category = Category(**payload.model_dump())
+    db.add(category)
+    db.commit()
+    db.refresh(category)
+    return category
+
+
+@admin_router.put("/categories/{category_id}", response_model=CategoryOut)
+def update_category(category_id: str, payload: CategoryInput, db: Session = Depends(get_db)):
+    _safe_category(payload.name)
+    category = db.get(Category, category_id)
+    if not category:
+        raise HTTPException(status_code=404, detail="Category not found")
+    for key, value in payload.model_dump().items():
+        setattr(category, key, value)
+    db.commit()
+    return category
+
+
+@admin_router.delete("/categories/{category_id}", status_code=204)
+def deactivate_category(category_id: str, db: Session = Depends(get_db)):
+    category = db.get(Category, category_id)
+    if not category:
+        raise HTTPException(status_code=404, detail="Category not found")
+    category.active = False
+    db.commit()
+
+
+@admin_router.get("/orders", response_model=list[OrderOut])
+def admin_orders(db: Session = Depends(get_db)):
+    return db.scalars(select(Order).options(joinedload(Order.items)).order_by(Order.created_at.desc())).unique().all()
+
+
+@admin_router.put("/orders/{order_id}/status", response_model=OrderOut)
+def update_order_status(order_id: str, payload: OrderStatusInput, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    order = db.scalar(select(Order).where(Order.id == order_id).options(joinedload(Order.items)).with_for_update(of=Order))
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    requested_status = OrderStatus(payload.order_status)
+    if order.payment_status != PaymentStatus.paid:
+        allowed_unpaid_statuses = {OrderStatus.cancelled}
+        if order.payment_status == PaymentStatus.pending and order.order_status != OrderStatus.cancelled:
+            allowed_unpaid_statuses.add(OrderStatus.pending)
+        if requested_status not in allowed_unpaid_statuses:
+            raise HTTPException(status_code=409, detail="Unpaid orders must remain pending or be cancelled")
+        if order.order_status == OrderStatus.cancelled and requested_status != OrderStatus.cancelled:
+            raise HTTPException(status_code=409, detail="Cancelled orders cannot be reopened")
+    previous_status = order.order_status.value
+    if requested_status == OrderStatus.cancelled and order.payment_status == PaymentStatus.pending:
+        release_order_reservation(db, order, attempt_status="cancelled")
+    order.order_status = requested_status
+    if previous_status != payload.order_status:
+        dedupe_key = f"order:{order.id}:status:{payload.order_status}"
+        if not db.scalar(select(EmailNotification.id).where(EmailNotification.dedupe_key == dedupe_key)):
+            db.add(EmailNotification(
+                dedupe_key=dedupe_key, order_id=order.id, recipient=order.shipping_email,
+                notification_type="order_status_update", status="pending",
+            ))
+    db.commit()
+    if previous_status != payload.order_status:
+        background_tasks.add_task(notify_order_status, order.id, payload.order_status)
+    return order
+
+
+@admin_router.get("/customers", response_model=list[UserOut])
+def customers(db: Session = Depends(get_db)):
+    return db.scalars(select(User).where(User.role == Role.customer).order_by(User.created_at.desc())).all()
+
+
+@admin_router.get("/reviews", response_model=list[ReviewOut])
+def admin_reviews(db: Session = Depends(get_db)):
+    return db.scalars(select(Review).order_by(Review.created_at.desc())).all()
+
+
+@admin_router.put("/reviews/{review_id}", response_model=ReviewOut)
+def moderate_review(review_id: str, payload: ReviewStatusInput, db: Session = Depends(get_db)):
+    review = db.get(Review, review_id)
+    if not review:
+        raise HTTPException(status_code=404, detail="Review not found")
+    review.status = ReviewStatus(payload.status)
+    db.commit()
+    return review
+
+
+@admin_router.delete("/reviews/{review_id}", status_code=204)
+def delete_review(review_id: str, db: Session = Depends(get_db)):
+    review = db.get(Review, review_id)
+    if not review:
+        raise HTTPException(status_code=404, detail="Review not found")
+    db.delete(review)
+    db.commit()
+
+
+@admin_router.get("/contact-messages", response_model=list[ContactOut])
+def contact_messages(db: Session = Depends(get_db)):
+    return db.scalars(select(ContactMessage).order_by(ContactMessage.created_at.desc())).all()
+
+
+@admin_router.put("/contact-messages/{message_id}", response_model=ContactOut)
+def update_contact_status(message_id: str, payload: ContactStatusInput, db: Session = Depends(get_db)):
+    record = db.get(ContactMessage, message_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Contact message not found")
+    record.status = payload.status
+    db.commit()
+    return record
+
+
+@router.post("/products", response_model=ProductOut, status_code=201, dependencies=[Depends(require_admin)])
+def public_path_create_product(payload: ProductInput, db: Session = Depends(get_db)):
+    return create_product(payload, db)
+
+
+@router.put("/products/{product_id}", response_model=ProductOut, dependencies=[Depends(require_admin)])
+def public_path_update_product(product_id: str, payload: ProductInput, db: Session = Depends(get_db)):
+    return update_product(product_id, payload, db)
+
+
+@router.delete("/products/{product_id}", status_code=204, dependencies=[Depends(require_admin)])
+def public_path_delete_product(product_id: str, db: Session = Depends(get_db)):
+    return delete_product(product_id, db)
+
+
+router.include_router(admin_router)

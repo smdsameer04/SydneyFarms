@@ -1,0 +1,182 @@
+# Sydney Farms
+
+Sydney Farms is a single-farm, farm-to-customer storefront. The existing React storefront remains the customer UI; its product, identity, cart, checkout, order, review, contact, and admin flows now use a separate FastAPI service and relational database.
+
+## Architecture
+
+- Frontend: React, TypeScript, Vite, Lucide icons.
+- Backend: Python 3.11+, FastAPI, Pydantic, SQLAlchemy 2, Alembic, PyJWT, Argon2 password hashing.
+- Database: PostgreSQL with psycopg 3 for normal development/production. SQLite is supported for local API tests and quick smoke checks.
+- Frontend API client: `src/api.ts`; backend route and business logic: `backend/app/`.
+- Payments use Razorpay Standard Checkout. The backend creates Razorpay Orders from database-calculated cart prices and only marks an order paid after signature verification plus a server-side captured-payment fetch or a valid captured webhook. Configured SMTP sends best-effort transactional order/payment, order-status, payment-failure, and admin contact/paid-order notifications.
+
+## Project structure
+
+```text
+src/                         React storefront and typed API client
+backend/app/                 FastAPI, models, auth, schemas, routes, seed script
+backend/alembic/             schema migrations
+backend/tests/               API and business-rule tests
+backend/requirements.txt     Python dependencies
+backend/.env.example         backend configuration template
+```
+
+## Run locally
+
+### 1. PostgreSQL
+
+Create a PostgreSQL database named `sydney_farms` and a dedicated application user. Copy `backend/.env.example` to `backend/.env`, then set `DATABASE_URL` to that database, replace the JWT secret with a random secret of at least 32 characters, and set the allowed frontend origins. Never commit `.env` or use the example credentials in a deployed environment.
+
+### 2. Backend
+
+From the repository root, in PowerShell:
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -r backend/requirements.txt
+Copy-Item backend/.env.example backend/.env
+# Edit backend/.env with your PostgreSQL URL and a random JWT secret.
+Set-Location backend
+alembic upgrade head
+python -m app.seed
+uvicorn app.main:app --reload
+```
+
+The seed command creates the allowed categories, sample Sydney Farms products, and development accounts. Default development emails are `admin@sydneyfarms.example.com` and `customer@sydneyfarms.example.com`. A random development password is printed once when each account is first created. You can supply `SEED_ADMIN_PASSWORD` and `SEED_CUSTOMER_PASSWORD` in your local environment before seeding to choose local-only credentials. Change/remove these accounts before production.
+
+For payments, enable Razorpay test mode and add the test API Key ID and Key Secret to `backend/.env` as `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET`. Configure the webhook secret you choose in the Razorpay Dashboard as `RAZORPAY_WEBHOOK_SECRET`. With these settings absent, checkout returns a clear 503 configuration message and never simulates a payment. The Key ID is returned to the frontend only when starting checkout; the Key Secret and webhook secret stay on the backend.
+
+For transactional email, set `SMTP_HOST`, `SMTP_PORT`, and `SMTP_FROM_EMAIL`. Add `SMTP_USERNAME` and `SMTP_PASSWORD` when the relay requires authentication; port 465 uses implicit TLS and other ports use STARTTLS. `SMTP_FROM_NAME` defaults to Sydney Farms. Set `ADMIN_NOTIFICATION_EMAIL` to receive paid-order and contact-message alerts. If SMTP or the admin recipient is missing, the order/contact flow continues and no email is claimed as sent. Email is queued as a FastAPI background task after the database action succeeds.
+
+Outside development/test, startup validation requires SMTP host and sender address, and requires SMTP username/password to be supplied together when using authenticated relay access. The admin notification recipient remains optional.
+
+API docs: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs) · OpenAPI: [http://127.0.0.1:8000/openapi.json](http://127.0.0.1:8000/openapi.json) · Liveness: `/api/health` · Readiness: `/api/ready`.
+
+`/api/health` is a liveness endpoint and does not query PostgreSQL. `/api/ready` is a separate readiness endpoint and returns HTTP 503 if the database cannot answer a simple connectivity query. OpenAPI, Swagger, and ReDoc are enabled by default only in `development` and `test`; set `API_DOCS_ENABLED=true` to opt in explicitly or `false` to disable them in any environment.
+
+`APP_ENV` accepts only `development`, `test`, or `production`. Production responses include HSTS, `X-Content-Type-Options`, `Referrer-Policy`, and a restrictive `Permissions-Policy`. A Content-Security-Policy is deliberately not set by the API yet: the frontend currently uses externally hosted imagery/fonts and the final payment phase must define the complete script/frame/connect source list before enforcing CSP.
+
+Sensitive public routes (`POST /api/auth/login`, `POST /api/auth/register`, and `POST /api/contact`) have configurable fixed-window, in-process limits. Defaults are 5 requests per 15 minutes for login and 5 per hour for registration/contact. Set the corresponding `LOGIN_RATE_*`, `REGISTRATION_RATE_*`, and `CONTACT_RATE_*` variables to tune them. These limits are per application process; also configure edge rate limits and trusted proxy client-IP handling for multi-worker production deployments.
+
+### 3. Frontend
+
+In a second terminal from the repository root:
+
+```powershell
+npm install
+npm run dev
+```
+
+Development defaults to `http://127.0.0.1:8000/api`; production defaults to the same-origin `/api`. Set `VITE_API_BASE_URL` at build time only when the frontend uses a separate API origin, for example `https://api.example.com/api`. Vite variables are public and compiled into the bundle: never put backend secrets in any `VITE_*` setting.
+
+## Database migrations and tests
+
+Run migrations from `backend/`:
+
+```powershell
+alembic upgrade head
+alembic revision --autogenerate -m "describe schema change"
+```
+
+Run backend tests from the repository root with a test-only key/database:
+
+```powershell
+$env:JWT_SECRET_KEY = "local-test-secret-at-least-32-characters-long"
+$env:DATABASE_URL = "sqlite:///./test_sydney_farms.db"
+python -m pytest backend/tests -q
+```
+
+The tests use an isolated SQLite database and verify registration, login, authorization, product reads, cart ownership/pricing, inventory validation, orders, review moderation, contact persistence, payment creation/signature verification/webhooks, transactional email templates/deduplication/failure behavior, and API docs. Payment and SMTP providers are mocked; no real payment or email is sent. The SQLite test run does not replace a PostgreSQL deployment check.
+
+### Local PostgreSQL test verification
+
+The normal test suite intentionally uses disposable in-memory SQLite fixtures. To run the opt-in PostgreSQL integration checks, first apply migrations to the dedicated local `sydneyfarms_test` database, then run from `backend/` so `backend/.env` is loaded:
+
+```powershell
+python -m alembic upgrade head
+python -m alembic check
+$env:RUN_POSTGRES_INTEGRATION = "1"
+python -m pytest -q tests/test_postgres_integration.py
+Remove-Item Env:RUN_POSTGRES_INTEGRATION
+```
+
+The PostgreSQL test flag is required and the integration test refuses databases other than `sydneyfarms_test`. It uses isolated UUID-tagged rows and rolls back or removes only its own test data. Do not use this test configuration against production or a shared database.
+
+Frontend build:
+
+```powershell
+npm run build
+```
+
+## API overview
+
+Public: `GET /api/health`, `GET /api/categories`, `GET /api/products`, `GET /api/products/{id}`, `GET /api/products/slug/{slug}`, `GET /api/products/{id}/reviews`, `POST /api/contact`.
+
+Authentication: `GET /api/auth/csrf`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`. Browser auth uses a short-lived HttpOnly JWT cookie; the frontend does not store JWTs in localStorage. Mutating cookie-authenticated requests include the double-submit CSRF header. Bearer auth remains available for non-browser API clients.
+
+Customer-authenticated: `GET/DELETE /api/cart`, `POST /api/cart/items`, `PUT/DELETE /api/cart/items/{id}`, `GET /api/orders`, `GET /api/orders/{id}`, `POST /api/payments/create-order`, `POST /api/payments/verify`, `POST /api/payments/retry/{order_id}`, `POST /api/products/{id}/reviews`. The legacy `POST /api/orders` endpoint returns `410 Gone`; orders must enter through verified payment checkout.
+
+The unauthenticated Razorpay webhook endpoint is `POST /api/payments/webhook`; it validates `X-Razorpay-Signature` against the raw body, uses `X-Razorpay-Event-Id` for replay-safe idempotency, and supports `payment.captured` and `payment.failed`. In Razorpay Dashboard test mode, add your public backend URL ending in `/api/payments/webhook` and subscribe to both events. For local tests, use a tunnel URL because Razorpay cannot call a private localhost address. Webhook events are stored with a unique provider event ID. The `payment_attempts` table keeps provider-order references across retries so delayed captures remain associated with the original Sydney Farms order. A verified failed-payment event releases reserved stock and closes that attempt; retry rechecks stock and creates a new provider order.
+
+The integration follows Razorpay's [Standard Checkout integration](https://razorpay.com/docs/server-integration/python/test-app/) and [payment security guidance](https://razorpay.com/security/checklist/): callback signatures use HMAC-SHA256 with the server-stored provider order ID, and the backend checks captured status and amount against Razorpay's Payments API before confirming.
+
+Email delivery is recorded in `email_notifications` with a unique deduplication key per order event/contact alert. Failed SMTP sends are logged with the exception type only and do not change a paid order or contact submission. The retry job uses exponential backoff, a five-attempt maximum and permanent failure treatment for invalid recipient/SMTP 5xx errors. Schedule `python -m app.jobs.retry_emails` from `backend/` every five minutes. Review exhausted records in `email_notifications` and correct recipient/configuration issues before manual recovery; sent notifications remain deduplicated.
+
+Contact-admin and order-status notification records are inserted in the same database transaction as the contact/status change, so a process exit before its FastAPI background task runs leaves a retryable record. Payment-related notification enqueue behavior remains unchanged and is intentionally deferred with the payment work; it still depends on the existing in-process background-task dispatch.
+
+Admin-authenticated: dashboard, products and stock, categories, orders/status, customers, review moderation, and contact-message management under `/api/admin/*`. All management endpoints require the admin role.
+
+The catalogue supports search, category, price range, availability, sort order, and pagination query parameters. Sydney Farms is one farm; the supported categories are Vegetables, Fruits, and Dairy. Organic, Grains, and Farm Essentials are explicitly disallowed by schema validation and database constraints.
+
+## Production configuration still required
+
+- Provision PostgreSQL and run Alembic migrations against it in the target environment.
+- Set strong secrets and production CORS origins; provision/rotate the admin account.
+- Set Razorpay test credentials and complete test transactions, then configure production credentials, auto-capture, live webhooks, webhook delivery monitoring, and reconciliation before accepting production payments. No real Razorpay credentials were configured in this workspace, so external sandbox transactions were not run.
+- Schedule `python -m app.jobs.expire_reservations` from `backend/` every minute; alert on missed runs and reconcile late captured payments. Orders have a configurable 15-minute reservation by default (`PAYMENT_RESERVATION_MINUTES`, allowed 5–60). Expiration sets payment to failed and order to cancelled, then releases stock once. A late provider capture is recorded as paid but leaves the order cancelled for manual reconciliation/refund.
+- Configure and verify the production SMTP relay and admin notification address; schedule the five-minute email retry job and monitor exhausted notification records.
+- Configure managed product-image storage and a real farm location/map as needed.
+- Add deployment-specific observability, backups, TLS, and operational policies.
+
+Browser login/register responses set a Secure (outside development), HttpOnly, SameSite=Lax session cookie with the configured JWT expiry. The frontend bootstraps a CSRF token and sends it in `X-CSRF-Token` for writes; logout clears both cookies. Use same-site frontend/API origins and explicit credentialed CORS. Bearer JWT support remains for programmatic clients. Expired cookie sessions receive 401 and the storefront returns to sign-in after protected requests.
+
+The two one-shot maintenance commands above are designed to run from cron; no persistent worker or second scheduler is required. On a Linux host with the app installed at `/srv/sydney-farms` and its virtual environment at `/srv/sydney-farms/.venv`, install these entries with `sudo crontab -e` (adjust paths and log destinations to the deployment):
+
+```cron
+* * * * * cd /srv/sydney-farms/backend && /srv/sydney-farms/.venv/bin/python -m app.jobs.expire_reservations >> /var/log/sydney-farms-reservations.log 2>&1
+*/5 * * * * cd /srv/sydney-farms/backend && /srv/sydney-farms/.venv/bin/python -m app.jobs.retry_emails >> /var/log/sydney-farms-email-retries.log 2>&1
+```
+
+Run each command once manually after deployment and confirm successful logs before installing the schedule. Ensure the cron user can read the production environment, connect to PostgreSQL, and write the configured logs. Monitor missed runs and exhausted email rows. For recovery after an outage, run both commands manually once, inspect overdue pending orders and failed/exhausted email rows, and reconcile late captured payments against Razorpay before retrying or refunding. The reservation expiry job cancels/reconciles the internal order and releases stock; it cannot cancel a Razorpay Checkout order already created, so a late capture remains a manual reconciliation case.
+
+### Razorpay test-mode verification runbook
+
+1. Use a dedicated non-production database and set `APP_ENV=development` (or a separate test environment), PostgreSQL or isolated test SQLite, and credentials copied from the Razorpay **Test Mode** dashboard only. Confirm the public key ID begins with the test-mode prefix before starting; never paste the secret into a frontend variable or command output.
+2. Set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and a locally chosen `RAZORPAY_WEBHOOK_SECRET` in the backend environment. Start the backend and frontend, sign in as a test customer, add an in-stock product, and confirm the server-calculated amount in the checkout/order summary.
+3. Complete one successful sandbox checkout using a current test payment method listed in Razorpay's official [test integration documentation](https://razorpay.com/docs/server-integration/python/test-app/). Confirm the backend order is paid only after verification, and inspect order/payment references, `paid_at`, inventory, and the admin Orders view.
+4. Start a separate checkout and use a provider-documented failure or cancel path. Confirm it is not marked paid, the attempt remains recorded, stock is released according to the order state, and retry creates a valid new attempt.
+5. For webhook testing, expose only the local test backend through an approved temporary HTTPS tunnel, register its `/api/payments/webhook` URL in the Razorpay Test Mode dashboard, and subscribe to `payment.captured` and `payment.failed`. Verify signature rejection for an invalid signature and safe handling of a repeated event. Remove the temporary webhook endpoint after testing. Never disable signature validation.
+6. Use only a test inbox/SMTP relay if checking email. Verify notification rows and deduplication; do not interpret a missing SMTP configuration as a sent email. Run the reservation job against a controlled, expired test order and run it a second time to confirm stock is not released twice.
+
+The local PostgreSQL test database is `sydneyfarms_test`; PostgreSQL integration checks are opt-in and use a fake payment gateway. Razorpay credentials and SMTP are not configured in this workspace, so no provider payment, webhook delivery, or real email was performed. Do not use this procedure against production credentials or production data.
+
+## Production readiness checklist
+
+Complete and verify each item in the target environment before opening the store:
+
+- **Database:** provision PostgreSQL with a dedicated least-privilege role; set `APP_ENV=production` and `DATABASE_URL`; run `alembic upgrade head`; test a fresh restore from encrypted, scheduled backups and document recovery objectives. Check existing inventory for negative values before applying the stock constraints.
+- **Secrets:** generate a unique high-entropy `JWT_SECRET_KEY`; configure `JWT_ALGORITHM=HS256` and a short access-token lifetime; store/rotate database, Razorpay, SMTP, and admin credentials in the deployment secret manager. Do not use `.env.example` values. `.env`, `.env.local`, and `.env.*` files are ignored; the checked-in example is placeholders only.
+- **Web and API:** deploy frontend and backend separately or behind a same-origin reverse proxy; set explicit `CORS_ORIGINS` to HTTPS frontend origins (no wildcard); configure `VITE_API_BASE_URL` only if needed; enforce HTTPS and set the production domain/DNS and certificate renewal.
+- **SPA routing:** configure the frontend host/reverse proxy to serve `index.html` for client-side routes such as `/products/...`, `/cart`, and `/admin/*`; the repository does not include provider-specific hosting rules. For a separate API host, build with `VITE_API_BASE_URL=https://<api-host>/api`; otherwise route same-origin `/api` to FastAPI.
+- **Payments:** configure live Razorpay key ID, secret, and webhook secret only in backend environment; set the public Razorpay Key ID through the authenticated checkout response; configure the HTTPS webhook URL `/api/payments/webhook` for captured/failed events; verify live webhook delivery, reconciliation and alerting. No sandbox or live transaction was performed in this audit.
+- **Email:** configure `SMTP_HOST`, `SMTP_FROM_EMAIL` and, when needed, `SMTP_USERNAME`/`SMTP_PASSWORD`; configure `ADMIN_NOTIFICATION_EMAIL` for admin alerts; schedule the retry job and monitor failed/exhausted records. Delivery remains best effort even though production startup requires the base SMTP configuration.
+- **Operations:** enable application/database monitoring, alert on failed migrations, payment/webhook errors, email failures, low disk/connection capacity; test rollback and recovery. Do not expose debug mode or API stack traces publicly.
+- **Edge security:** configure deployment-level rate limits for login, registration, contact, and payment endpoints; set a restrictive Content Security Policy compatible with Razorpay Checkout, plus HSTS, `X-Content-Type-Options`, and an appropriate referrer policy.
+
+### Audit limitations
+
+The main API test suite uses disposable SQLite fixtures. Opt-in PostgreSQL integration checks have been run against the dedicated local PostgreSQL 18.6 `sydneyfarms_test` database, including schema/constraint checks, customer/admin API flows, payment reservation expiry and retry, webhook idempotency, and concurrent inventory locking. These checks do not establish production database readiness or exercise production data. Payment integration was not exercised with Razorpay sandbox credentials. Reservation expiry and email retries require their scheduled commands to be configured and monitored in production. A provider capture after local expiration is recorded as paid while the order remains cancelled; manually reconcile/refund it. Cookie auth limits direct token access from JavaScript but does not prevent other XSS risks; keep a strict content security policy and review third-party scripts before production.
+
+The package graph installed cleanly (`npm ls --depth=0`), but vulnerability database access was unavailable for `npm audit`, and `pip-audit` is not installed. Run both advisory scans in connected CI before release; do not infer a clean vulnerability report from this audit.
+
