@@ -90,12 +90,50 @@ Development defaults to `http://127.0.0.1:8000/api`; production defaults to the 
 
 ## Database migrations and tests
 
-Run migrations from `backend/`:
+The checked-in Alembic history is the schema source of truth. The backend Render
+Web Service must run migrations as part of its **Start Command**, because Render
+does not provide a pre-deploy command on Free web services. From the repository
+root set the Render service's Root Directory to `backend`, Build Command to
+`pip install -r requirements.txt`, and Start Command to:
+
+```sh
+bash start.sh
+```
+
+The startup script refuses to run unless `DATABASE_URL` points to PostgreSQL.
+Render injects `PORT`. Uvicorn starts only after Alembic reaches the single
+current head; a migration error therefore fails the deploy instead of starting
+an API against a partial schema. The PostgreSQL Alembic environment takes a
+database advisory lock so concurrent starts serialize, and Alembic's version
+table makes completed revisions safe to retry. No seed command or
+`create_all()` call is part of deployment. On each deploy, the command checks
+for unapplied revisions and applies only those revisions.
+
+Set the backend's existing environment variables in Render's Environment page,
+including `APP_ENV=development`, `DATABASE_URL` using the Render PostgreSQL
+**internal** connection string, `JWT_SECRET_KEY`, and `CORS_ORIGINS` containing
+the deployed frontend origin. Do not put secrets in this README or source
+control. Keep payment credentials reserved for the final payment phase; the
+migration command does not set or enable them. To initialize the currently
+empty development database, commit/push these changes and redeploy the backend;
+the first start will apply the complete existing migration chain before the
+health checks pass. Inspect deploy logs for Alembic's `Running upgrade` entries
+and then confirm `/api/ready` reports the database available and `/api/products`
+returns successfully.
+
+For local development, activate the backend virtual environment, load the
+backend's local `.env`, and run migrations from `backend/` before launching the
+API. Example PowerShell commands from the repository root:
 
 ```powershell
+python -m pip install -r backend/requirements.txt
+Set-Location backend
 alembic upgrade head
 alembic revision --autogenerate -m "describe schema change"
 ```
+
+Run `alembic upgrade head` again after creating any reviewed migration. It is
+safe to rerun; it does not recreate already applied revisions.
 
 Run backend tests from the repository root with a test-only key/database:
 
