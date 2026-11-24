@@ -12,6 +12,38 @@ def test_standard_postgres_urls_select_installed_psycopg_driver():
     assert normalize_database_url("postgresql+psycopg://user:pass@host/db") == "postgresql+psycopg://user:pass@host/db"
 
 
+def test_postgres_advisory_lock_transaction_is_committed_before_alembic():
+    from types import SimpleNamespace
+
+    from app.db.migrations import acquire_migration_lock, release_migration_lock
+
+    class FakePostgresConnection:
+        dialect = SimpleNamespace(name="postgresql")
+
+        def __init__(self):
+            self.events = []
+            self.in_transaction = False
+
+        def execute(self, statement):
+            assert not self.in_transaction
+            self.events.append("execute")
+            self.in_transaction = True
+
+        def commit(self):
+            assert self.in_transaction
+            self.events.append("commit")
+            self.in_transaction = False
+
+    connection = FakePostgresConnection()
+    assert acquire_migration_lock(connection) is True
+    # Alembic must enter its own transaction after the lock's autobegun one ended.
+    assert connection.in_transaction is False
+    assert connection.events == ["execute", "commit"]
+    release_migration_lock(connection)
+    assert connection.in_transaction is False
+    assert connection.events == ["execute", "commit", "execute", "commit"]
+
+
 def test_migration_history_has_one_head_and_ini_is_present():
     config = Config("alembic.ini")
     scripts = ScriptDirectory.from_config(config)

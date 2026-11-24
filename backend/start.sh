@@ -10,4 +10,5 @@ case "${DATABASE_URL:-}" in
 esac
 
 alembic upgrade head
+python -m app.db.verify_schema
 exec uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8000}"

@@ -107,7 +107,10 @@ an API against a partial schema. The PostgreSQL Alembic environment takes a
 database advisory lock so concurrent starts serialize, and Alembic's version
 table makes completed revisions safe to retry. No seed command or
 `create_all()` call is part of deployment. On each deploy, the command checks
-for unapplied revisions and applies only those revisions.
+for unapplied revisions and applies only those revisions. A post-migration
+check logs the active database name, schema, search path, Alembic revision, and
+whether `products` is visible to the API connection; it exits before Uvicorn if
+the revision or table is missing.
 
 Set the backend's existing environment variables in Render's Environment page,
 including `APP_ENV=development`, `DATABASE_URL` using the Render PostgreSQL

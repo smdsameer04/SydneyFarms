@@ -9,7 +9,10 @@ import uuid
 import hashlib
 import hmac
 import json
+from pathlib import Path
 
+from alembic import command
+from alembic.config import Config
 import pytest
 from sqlalchemy import delete, func, inspect, select, text
 from sqlalchemy.exc import IntegrityError
@@ -29,6 +32,19 @@ def _postgres_engine():
     if engine.dialect.name != "postgresql" or engine.url.database != "sydneyfarms_test":
         pytest.fail("PostgreSQL integration tests require the dedicated sydneyfarms_test database")
     return engine
+
+
+def test_alembic_upgrade_commits_products_and_revision_to_api_database():
+    engine = _postgres_engine()
+    alembic_ini = Path(__file__).resolve().parents[1] / "alembic.ini"
+    command.upgrade(Config(str(alembic_ini)), "head")
+
+    with engine.connect() as connection:
+        product_table = connection.execute(text("SELECT to_regclass('products')::text")).scalar_one()
+        revisions = set(connection.execute(text("SELECT version_num FROM alembic_version")).scalars())
+
+    assert product_table is not None
+    assert revisions == {"c71a2f9d8e40"}
 
 
 def test_postgres_schema_and_transactional_model_roundtrip():
