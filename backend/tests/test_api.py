@@ -41,7 +41,42 @@ def test_production_session_cookies_require_secure_flag(monkeypatch):
     import app.auth as auth
     monkeypatch.setattr(auth, "get_settings", lambda: SimpleNamespace(app_env="production", access_token_expire_minutes=30))
     options = auth.csrf_cookie_options()
-    assert options["secure"] is True and options["samesite"] == "lax"
+    assert options["secure"] is True and options["samesite"] == "none"
+
+
+def test_https_cross_origin_development_cookies_are_accepted_by_browser(monkeypatch):
+    from types import SimpleNamespace
+    from starlette.requests import Request
+    import app.auth as auth
+
+    monkeypatch.setattr(auth, "get_settings", lambda: SimpleNamespace(app_env="development", access_token_expire_minutes=30))
+    request = Request({
+        "type": "http", "scheme": "http", "method": "GET", "path": "/api/auth/csrf",
+        "query_string": b"", "headers": [(b"origin", b"https://sydneyfarms-dev-web.onrender.com")],
+    })
+    options = auth.csrf_cookie_options(request)
+    assert options["secure"] is True and options["samesite"] == "none"
+
+
+def test_csrf_endpoint_sets_secure_cross_site_cookie(client):
+    response = client.get("/api/auth/csrf", headers={"Origin": "https://sydneyfarms-dev-web.onrender.com"})
+    cookie = response.headers["set-cookie"].casefold()
+    assert response.status_code == 200
+    assert "samesite=none" in cookie and "secure" in cookie
+
+
+def test_local_development_cookies_remain_usable_without_https(monkeypatch):
+    from types import SimpleNamespace
+    from starlette.requests import Request
+    import app.auth as auth
+
+    monkeypatch.setattr(auth, "get_settings", lambda: SimpleNamespace(app_env="development", access_token_expire_minutes=30))
+    request = Request({
+        "type": "http", "scheme": "http", "method": "GET", "path": "/api/auth/csrf",
+        "query_string": b"", "headers": [(b"origin", b"http://localhost:5173")],
+    })
+    options = auth.csrf_cookie_options(request)
+    assert options["secure"] is False and options["samesite"] == "lax"
 
 
 def test_protected_me_endpoint_requires_token_and_returns_current_user(client, customer_headers):

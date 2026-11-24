@@ -44,20 +44,27 @@ def csrf_token() -> str:
     return secrets.token_urlsafe(32)
 
 
-def csrf_cookie_options() -> dict:
+def csrf_cookie_options(request: Request | None = None) -> dict:
     settings = get_settings()
-    return {"secure": settings.app_env.casefold() not in {"development", "test"}, "samesite": "lax", "path": "/",
+    secure = settings.app_env.casefold() not in {"development", "test"}
+    if request is not None:
+        origin = request.headers.get("origin", "").casefold()
+        # Render's sibling *.onrender.com services are cross-site because
+        # onrender.com is a public suffix. HTTPS browser requests need None;
+        # Secure is mandatory for browsers to accept that cookie policy.
+        secure = secure or request.url.scheme == "https" or origin.startswith("https://")
+    return {"secure": secure, "samesite": "none" if secure else "lax", "path": "/",
             "max_age": settings.access_token_expire_minutes * 60}
 
 
-def issue_session(response: Response, user: User) -> None:
+def issue_session(request: Request, response: Response, user: User) -> None:
     settings = get_settings()
     response.set_cookie(SESSION_COOKIE, create_access_token(user), httponly=True,
-                        **{**csrf_cookie_options(), "max_age": settings.access_token_expire_minutes * 60})
+                        **{**csrf_cookie_options(request), "max_age": settings.access_token_expire_minutes * 60})
 
 
-def clear_session(response: Response) -> None:
-    options = csrf_cookie_options()
+def clear_session(request: Request, response: Response) -> None:
+    options = csrf_cookie_options(request)
     response.delete_cookie(SESSION_COOKIE, path="/", secure=options["secure"], samesite=options["samesite"], httponly=True)
     response.delete_cookie(CSRF_COOKIE, path="/", secure=options["secure"], samesite=options["samesite"])
 

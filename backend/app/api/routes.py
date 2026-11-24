@@ -1,7 +1,7 @@
 import secrets
 from decimal import Decimal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session, joinedload
 
@@ -95,15 +95,15 @@ def readiness(db: Session = Depends(get_db)):
 
 
 @router.get("/auth/csrf")
-def get_csrf_token(response: Response):
+def get_csrf_token(request: Request, response: Response):
     token = csrf_token()
-    response.set_cookie(CSRF_COOKIE, token, httponly=False, **csrf_cookie_options())
+    response.set_cookie(CSRF_COOKIE, token, httponly=False, **csrf_cookie_options(request))
     return {"csrf_token": token}
 
 
 @router.post("/auth/register", response_model=AuthOut, status_code=201,
              dependencies=[Depends(public_route_limit("registration"))])
-def register(payload: UserCreate, response: Response, _: str = Depends(require_csrf), db: Session = Depends(get_db)):
+def register(payload: UserCreate, request: Request, response: Response, _: str = Depends(require_csrf), db: Session = Depends(get_db)):
     email = payload.email.lower()
     if db.scalar(select(User).where(User.email == email)):
         raise HTTPException(status_code=409, detail="An account with this email already exists")
@@ -111,16 +111,16 @@ def register(payload: UserCreate, response: Response, _: str = Depends(require_c
     db.add(user)
     db.commit()
     db.refresh(user)
-    issue_session(response, user)
+    issue_session(request, response, user)
     return AuthOut(user=user)
 
 
 @router.post("/auth/login", response_model=AuthOut, dependencies=[Depends(public_route_limit("login"))])
-def login(payload: LoginInput, response: Response, _: str = Depends(require_csrf), db: Session = Depends(get_db)):
+def login(payload: LoginInput, request: Request, response: Response, _: str = Depends(require_csrf), db: Session = Depends(get_db)):
     user = db.scalar(select(User).where(User.email == payload.email.lower()))
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Email or password is incorrect", headers={"WWW-Authenticate": "Bearer"})
-    issue_session(response, user)
+    issue_session(request, response, user)
     return AuthOut(user=user)
 
 
@@ -179,8 +179,8 @@ def product_by_id(product_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/auth/logout")
-def logout(response: Response, user: User = Depends(get_current_user)):
-    clear_session(response)
+def logout(request: Request, response: Response, user: User = Depends(get_current_user)):
+    clear_session(request, response)
     return {"detail": "Signed out"}
 
 
