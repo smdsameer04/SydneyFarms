@@ -1,4 +1,5 @@
 import argparse
+import argparse
 import os
 import secrets
 
@@ -16,13 +17,13 @@ CATEGORIES = [
 ]
 
 PRODUCTS = [
-    ("Fresh Tomatoes", "fresh-tomatoes", "Sun-ripened, full of flavour and picked at their best.", "Vegetables", 80, "500 g", 42, "photo-1546094096-0df4bcaaa337"),
-    ("Fresh Spinach", "fresh-spinach", "Tender, nutrient-rich leaves picked fresh from the field.", "Vegetables", 60, "250 g", 30, "photo-1576045057995-568f588f82fb"),
-    ("Field Carrots", "field-carrots", "Sweet, crisp carrots pulled fresh from the soil.", "Vegetables", 45, "500 g", 26, "photo-1445282768818-728615cc910a"),
-    ("Fresh Apples", "fresh-apples", "Crisp, juicy apples selected for a perfect bite.", "Fruits", 120, "1 kg", 18, "photo-1560806887-1e4cd0b6cbd6"),
-    ("Fresh Green Beans", "fresh-green-beans", "Bright green beans with a satisfying farm-fresh crunch.", "Vegetables", 70, "250 g", 22, "photo-1567375698348-5d9d5ae99de0"),
-    ("Farm Fresh Milk", "farm-fresh-milk", "Creamy goodness from our own dairy.", "Dairy", 65, "1 L", 16, "photo-1563636619-e9143da7973b"),
-    ("Sweet Oranges", "sweet-oranges", "Bright, fragrant citrus bursting with natural sweetness.", "Fruits", 95, "1 kg", 35, "photo-1547514701-42782101795e"),
+    ("Fresh Tomatoes", "fresh-tomatoes", "Sun-ripened, full of flavour and picked at their best.", "Vegetables", 160, "1 kg", "photo-1546094096-0df4bcaaa337"),
+    ("Field Carrots", "field-carrots", "Sweet, crisp carrots pulled fresh from the soil.", "Vegetables", 90, "1 kg", "photo-1445282768818-728615cc910a"),
+    ("Fresh Apples", "fresh-apples", "Crisp, juicy apples selected for a perfect bite.", "Fruits", 120, "1 kg", "photo-1560806887-1e4cd0b6cbd6"),
+    ("Farm Fresh Milk", "farm-fresh-milk", "Creamy goodness from our own dairy.", "Dairy", 65, "1 L", "photo-1563636619-e9143da7973b"),
+    ("Sweet Oranges", "sweet-oranges", "Bright, fragrant citrus bursting with natural sweetness.", "Fruits", 95, "1 kg", "photo-1547514701-42782101795e"),
+    ("Fresh Anjeer", "anjeer-figs", "Fresh anjeer, cultivated with a focus on quality, freshness, and careful cultivation. ₹200 per kg; minimum order 2 kg in 0.5 kg increments.", "Fruits", 200, "0.5 kg", "photo-1490474418585-ba9bad8fd0ea"),
+    ("Dried Anjeer", "dried-anjeer", "Dried anjeer from Sydney Farms.", "Fruits", 1000, "1 kg", "photo-1490474418585-ba9bad8fd0ea"),
 ]
 
 
@@ -31,14 +32,36 @@ def seed_database(db: Session, *, catalog_only: bool = False) -> None:
         if not db.scalar(select(Category.id).where(Category.slug == slug)):
             db.add(Category(name=name, slug=slug, description=description, image=image, active=True))
     db.flush()
-    for name, slug, description, category, price, weight, stock, image_id in PRODUCTS:
-        if db.scalar(select(Product.id).where(Product.slug == slug)):
+    for name, slug, description, category, price, weight, image_id in PRODUCTS:
+        variant_price = 100 if slug == "anjeer-figs" else price
+        existing = db.scalar(select(Product).where(Product.slug == slug))
+        if existing:
+            # These owner-confirmed Anjeer prices supersede the earlier Fresh Anjeer
+            # listing. Leave unrelated catalogue entries and historical order snapshots alone.
+            if slug not in {"anjeer-figs", "dried-anjeer"}:
+                continue
+            product = existing
+            product.name = name
+            product.description = description
+            product.category = category
+            product.price = price
+            product.image = f"https://images.unsplash.com/{image_id}?auto=format&fit=crop&w=900&q=85"
+            product.active = True
+            variants = db.scalars(select(ProductVariant).where(ProductVariant.product_id == product.id).order_by(ProductVariant.id)).all()
+            if variants:
+                variants[0].weight = weight
+                variants[0].price = variant_price
+                variants[0].active = True
+                for variant in variants[1:]:
+                    variant.active = False
+            else:
+                db.add(ProductVariant(product_id=product.id, weight=weight, price=variant_price, active=True))
             continue
         product = Product(name=name, slug=slug, description=description, category=category,
-                          price=price, stock=stock, image=f"https://images.unsplash.com/{image_id}?auto=format&fit=crop&w=900&q=85", active=True)
+                          price=price, image=f"https://images.unsplash.com/{image_id}?auto=format&fit=crop&w=900&q=85", active=True)
         db.add(product)
         db.flush()
-        db.add(ProductVariant(product_id=product.id, weight=weight, price=price, stock=stock, active=True))
+        db.add(ProductVariant(product_id=product.id, weight=weight, price=variant_price, active=True))
     if not catalog_only:
         admin_email = os.getenv("SEED_ADMIN_EMAIL", "admin@sydneyfarms.example.com").lower()
         customer_email = os.getenv("SEED_CUSTOMER_EMAIL", "customer@sydneyfarms.example.com").lower()

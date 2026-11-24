@@ -1,19 +1,19 @@
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from decimal import Decimal
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    app_env: Literal["development", "test", "production"] = "development"
+    app_env: Literal["development", "test", "production"]
     database_url: str = "sqlite:///./sydney_farms.db"
     jwt_secret_key: str
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = Field(default=30, gt=0, le=10080)
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"])
-    low_stock_threshold: int = 8
     payment_reservation_minutes: int = Field(default=15, ge=5, le=60)
     razorpay_key_id: str | None = None
     razorpay_key_secret: str | None = None
@@ -32,8 +32,27 @@ class Settings(BaseSettings):
     registration_rate_window_seconds: int = Field(default=3600, ge=1, le=86400)
     contact_rate_limit: int = Field(default=5, ge=1, le=1000)
     contact_rate_window_seconds: int = Field(default=3600, ge=1, le=86400)
+    fresh_anjeer_serviceable_pin_codes: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    dried_anjeer_serviceable_pin_codes: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    kurnool_city_pin_codes: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    dried_delivery_exact_1000: Decimal | None = Field(default=None, ge=0)
+    dried_delivery_exact_2000: Decimal | None = Field(default=None, ge=0)
+    combined_delivery_exact_1000: Decimal | None = Field(default=None, ge=0)
+    combined_delivery_exact_2000: Decimal | None = Field(default=None, ge=0)
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def require_explicit_app_env(cls, values: object) -> object:
+        if isinstance(values, dict) and not values.get("app_env"):
+            raise ValueError("APP_ENV must be explicitly set to development, test, or production")
+        return values
 
     @field_validator("jwt_secret_key")
     @classmethod
@@ -62,6 +81,23 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return [origin.strip() for origin in value.split(",") if origin.strip()]
         return value
+
+    @field_validator("fresh_anjeer_serviceable_pin_codes", "dried_anjeer_serviceable_pin_codes", "kurnool_city_pin_codes", mode="before")
+    @classmethod
+    def parse_pin_codes(cls, value: object) -> object:
+        if value is None or value == "":
+            return []
+        if isinstance(value, str):
+            return [pin.strip() for pin in value.split(",") if pin.strip()]
+        return value
+
+    @field_validator("fresh_anjeer_serviceable_pin_codes", "dried_anjeer_serviceable_pin_codes", "kurnool_city_pin_codes")
+    @classmethod
+    def validate_pin_codes(cls, value: list[str]) -> list[str]:
+        normalized = [pin.strip() for pin in value]
+        if any(len(pin) != 6 or not pin.isdigit() for pin in normalized):
+            raise ValueError("Configured serviceability PIN codes must be six digits")
+        return normalized
 
     @model_validator(mode="after")
     def validate_deployment_configuration(self) -> "Settings":

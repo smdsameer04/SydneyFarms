@@ -8,6 +8,12 @@ export const farmLocation = {
   mapUrl: 'https://maps.app.goo.gl/GfoFwAcUiwxow2jQ9',
 } as const;
 
+export const businessContact = {
+  phone: '7981989816',
+  whatsapp: '7386042688',
+  email: 'To be updated',
+} as const;
+
 export const sampleReviews = [
   {
     id: 'sample-shaik-anwar',

@@ -6,11 +6,12 @@ from decimal import Decimal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, case, delete, or_, select, update
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.auth import get_current_user
 from app.db.session import get_db
+from app.delivery import DeliveryItem, DeliveryRuleUnavailable, calculate_delivery
 from app.email_service import notify_payment_failure, notify_payment_success
 from app.models import (Cart, CartItem, Order, OrderItem, OrderStatus, PaymentStatus,
                         PaymentAttempt, PaymentWebhookEvent, Product, ProductVariant, User)
@@ -21,24 +22,11 @@ from app.schemas import OrderOut, ShippingInput
 
 router = APIRouter(prefix="/api/payments", tags=["payments"])
 ZERO = Decimal("0.00")
-FREE_DELIVERY_AT = Decimal("499.00")
-DELIVERY_CHARGE = Decimal("40.00")
 logger = logging.getLogger("sydneyfarms.payments")
 
 
 def amount_matches(value: object, expected: int) -> bool:
     return type(value) is int and value == expected
-
-
-def reserve_stock(db: Session, product: Product, variant: ProductVariant, quantity: int) -> None:
-    reserved = db.execute(update(ProductVariant).where(
-        ProductVariant.id == variant.id, ProductVariant.active.is_(True), ProductVariant.stock >= quantity
-    ).values(stock=ProductVariant.stock - quantity))
-    if reserved.rowcount != 1:
-        raise HTTPException(status_code=409, detail=f"Not enough stock for {product.name}")
-    db.execute(update(Product).where(Product.id == product.id).values(
-        stock=case((Product.stock >= quantity, Product.stock - quantity), else_=0)
-    ))
 
 
 def _link_provider_order(db: Session, order_id: str, provider_order: dict, expected_amount: int,
@@ -50,12 +38,12 @@ def _link_provider_order(db: Session, order_id: str, provider_order: dict, expec
 
     order = db.scalar(select(Order).where(Order.id == order_id).with_for_update(of=Order))
     if not order or order.payment_status != PaymentStatus.pending or order.order_status != OrderStatus.pending:
-        raise HTTPException(status_code=409, detail="Checkout reservation is no longer active. Please retry checkout.")
+        raise HTTPException(status_code=409, detail="This checkout is no longer active. Please retry checkout.")
     if reservation_is_expired(order):
         order = db.scalar(select(Order).where(Order.id == order_id).options(joinedload(Order.items)).with_for_update(of=Order))
         release_order_reservation(db, order)
         db.commit()
-        raise HTTPException(status_code=409, detail="Checkout reservation expired. Please retry checkout.")
+        raise HTTPException(status_code=409, detail="Checkout expired. Please retry checkout.")
     if order.payment_order_id:
         raise HTTPException(status_code=409, detail="A payment order is already associated with this checkout.")
 
@@ -148,24 +136,29 @@ def create_payment_order(payload: ShippingInput, user: User = Depends(get_curren
         raise HTTPException(status_code=400, detail="Your cart is empty")
     subtotal = ZERO
     order_items = []
-    locked = []
     cart_snapshot = [(line.id, line.variant_id, line.quantity) for line in cart_items]
     for line in sorted(cart_items, key=lambda row: row.variant_id):
-        variant = db.scalar(select(ProductVariant).where(ProductVariant.id == line.variant_id).with_for_update())
+        variant = db.scalar(select(ProductVariant).where(ProductVariant.id == line.variant_id))
         product = db.get(Product, line.product_id)
         if not variant or not product or not product.active or not variant.active:
             db.rollback()
             raise HTTPException(status_code=409, detail="A product in your cart is no longer available")
-        if line.quantity > variant.stock:
-            db.rollback()
-            raise HTTPException(status_code=409, detail=f"Not enough stock for {product.name}")
         price = variant.price
         line_total = price * line.quantity
         subtotal += line_total
         order_items.append(OrderItem(product_id=product.id, variant_id=variant.id, product_name=product.name,
             weight=variant.weight, quantity=line.quantity, price=price, subtotal=line_total))
-        locked.append((line, product, variant))
-    delivery = ZERO if subtotal >= FREE_DELIVERY_AT else DELIVERY_CHARGE
+    try:
+        quote = calculate_delivery(
+            [DeliveryItem(line.product.slug, line.product.category, line.variant.weight, line.quantity,
+                          line.variant.price * line.quantity) for line in cart_items],
+            subtotal=subtotal, country=payload.country, state=payload.state,
+            city=payload.city, postal_code=payload.postal_code,
+        )
+    except DeliveryRuleUnavailable as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    delivery = quote.charge
     total = subtotal + delivery
     order = Order(user_id=user.id, order_number=f"SF-{secrets.token_hex(5).upper()}", subtotal=subtotal,
         delivery_charge=delivery, total=total, payment_status=PaymentStatus.pending, order_status=OrderStatus.pending,
@@ -174,16 +167,9 @@ def create_payment_order(payload: ShippingInput, user: User = Depends(get_curren
     order.items = order_items
     db.add(order)
     db.flush()
-    try:
-        for line, product, variant in locked:
-            reserve_stock(db, product, variant, line.quantity)
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
+    db.commit()
 
-    # The stock reservation and internal order are durable before the network call;
-    # the commit above releases all inventory/order locks here.
+    # The internal order is durable before the network call. Inventory is not tracked.
     provider_id = _create_and_link_provider_order(db, gateway, order,
                                                   receipt=order.order_number,
                                                   cart_snapshot=cart_snapshot)
@@ -208,18 +194,12 @@ def retry_payment(order_id: str, user: User = Depends(get_current_user), db: Ses
                                amount=int(order.total * 100), currency="INR")
     elif order.payment_status == PaymentStatus.pending:
         raise HTTPException(status_code=409, detail="Checkout setup is already in progress. Please retry shortly.")
-    variants = []
     for item in sorted(order.items, key=lambda row: row.variant_id):
-        variant = db.scalar(select(ProductVariant).where(ProductVariant.id == item.variant_id).with_for_update())
+        variant = db.scalar(select(ProductVariant).where(ProductVariant.id == item.variant_id))
         product = db.get(Product, item.product_id)
         if not variant or not product or not variant.active or not product.active:
             raise HTTPException(status_code=409, detail="A product in this order is no longer available")
-        if variant.stock < item.quantity:
-            raise HTTPException(status_code=409, detail=f"Not enough stock for {product.name}")
-        variants.append((variant, product, item.quantity))
     try:
-        for variant, product, quantity in variants:
-            reserve_stock(db, product, variant, quantity)
         order.payment_status = PaymentStatus.pending
         order.order_status = OrderStatus.pending
         order.reservation_expires_at = datetime.now(timezone.utc) + timedelta(minutes=get_settings().payment_reservation_minutes)
@@ -271,6 +251,7 @@ def verify_payment(payload: PaymentVerifyInput, background_tasks: BackgroundTask
         raise HTTPException(status_code=409, detail="Payment is already associated with another order")
     order.payment_id = payload.razorpay_payment_id
     order.payment_status = PaymentStatus.paid
+    order.order_status = OrderStatus.confirmed
     order.paid_at = datetime.now(timezone.utc)
     attempt.payment_id = payload.razorpay_payment_id
     attempt.status = "paid"
@@ -324,6 +305,7 @@ async def razorpay_webhook(request: Request, background_tasks: BackgroundTasks,
                         order.order_status = OrderStatus.cancelled
                         logger.warning("captured payment arrived after reservation expiry; order remains cancelled for reconciliation order=%s payment=%s", order.order_number, payment_id)
                     else:
+                        order.order_status = OrderStatus.confirmed
                         notification_order_id, notification_type = order.id, "paid"
                 elif order.payment_id != payment_id:
                     logger.error("additional captured payment requires refund reconciliation order=%s payment=%s", order.order_number, payment_id)

@@ -1,8 +1,10 @@
-export type ApiVariant = { id:string; weight:string; price:number|string; stock:number; active:boolean };
-export type ApiProduct = { id:string; name:string; slug:string; description:string; category:string; price:number|string; stock:number; image:string; active:boolean; variants:ApiVariant[]; rating?:number; review_count?:number };
+export type ApiVariant = { id:string; weight:string; price:number|string; active:boolean };
+export type ApiProduct = { id:string; name:string; slug:string; description:string; category:string; price:number|string; image:string; active:boolean; variants:ApiVariant[]; rating?:number; review_count?:number };
 export type UiProduct = Omit<ApiProduct,'price'> & { price:number; desc:string; unit:string; rating:number };
-export type ApiCartLine = { id:string; product_id:string; variant_id:string; product_name:string; slug:string; image:string; weight:string; quantity:number; price:number|string; subtotal:number|string; stock:number };
-export type ApiCart = { id:string; items:ApiCartLine[]; subtotal:number|string; delivery_charge:number|string; total:number|string };
+export type ApiCartLine = { id:string; product_id:string; variant_id:string; product_name:string; slug:string; image:string; weight:string; quantity:number; price:number|string; subtotal:number|string };
+export type ApiCart = { id:string; items:ApiCartLine[]; subtotal:number|string; delivery_charge:number|string|null; total:number|string|null };
+export type ApiDeliveryQuote = { subtotal:number|string; delivery_charge:number|string; total:number|string; note:string|null };
+export type ApiDeliveryCheck = { eligible:boolean; message:string };
 export type ApiOrderItem = { id:string; product_id:string; variant_id:string; product_name:string; weight:string; quantity:number; price:number|string; subtotal:number|string };
 export type ApiOrder = { id:string; user_id:string; order_number:string; subtotal:number|string; delivery_charge:number|string; total:number|string; payment_status:string; payment_provider:string|null; payment_order_id:string|null; payment_id:string|null; paid_at:string|null; reservation_expires_at:string|null; order_status:string; shipping_name:string; shipping_phone:string; shipping_email:string; address:string; city:string; state:string; postal_code:string; country:string; created_at:string; items:ApiOrderItem[] };
 export type PaymentStart = {order:ApiOrder;key_id:string;razorpay_order_id:string;amount:number;currency:string};
@@ -40,8 +42,9 @@ async function request<T>(path:string, init:RequestInit = {}, csrfRetried=false)
 const json=(method:string,data?:unknown):RequestInit=>({method,...(data===undefined?{}:{body:JSON.stringify(data)})});
 
 export function toUiProduct(p:ApiProduct):UiProduct{
-  const variant=p.variants?.find(v=>v.active) || p.variants?.[0];
-  return {...p,price:Number(variant?.price ?? p.price),stock:variant?.stock ?? p.stock,desc:p.description,unit:variant?.weight ?? 'Standard',rating:Number(p.rating||0)};
+  const variants=p.variants?.filter(v=>v.active) || [];
+  const variant=(p.slug==='anjeer-figs'&&variants.find(v=>v.weight.replace(/\s/g,'').toLowerCase()==='0.5kg')) || variants[0] || p.variants?.[0];
+  return {...p,price:Number(variant?.price ?? p.price),desc:p.description,unit:variant?.weight ?? 'Standard',rating:Number(p.rating||0)};
 }
 export const api={
   products:(query='')=>request<{items:ApiProduct[];total:number;page:number;page_size:number}>(`/products${query?`?${query}`:''}`),
@@ -56,6 +59,8 @@ export const api={
   updateCart:(itemId:string,quantity:number)=>request<ApiCart>(`/cart/items/${itemId}`,json('PUT',{quantity})),
   removeCart:(itemId:string)=>request<ApiCart>(`/cart/items/${itemId}`,{method:'DELETE'}),
   clearCart:()=>request<ApiCart>('/cart',{method:'DELETE'}),
+  deliveryQuote:(data:ShippingInput)=>request<ApiDeliveryQuote>('/delivery/quote',json('POST',data)),
+  deliveryCheck:(slug:string,postal_code:string,city='',state='')=>request<ApiDeliveryCheck>('/delivery/check',json('POST',{slug,postal_code,city,state,country:'India'})),
   orders:()=>request<ApiOrder[]>('/orders'),
   createPaymentOrder:(data:ShippingInput)=>request<PaymentStart>('/payments/create-order',json('POST',data)),
   retryPayment:(orderId:string)=>request<PaymentStart>(`/payments/retry/${encodeURIComponent(orderId)}`,json('POST')),
@@ -79,15 +84,12 @@ export const api={
   updateContact:(id:string,status:string)=>request<ApiContact>(`/admin/contact-messages/${id}`,json('PUT',{status})),
   moderateReview:(id:string,status:string)=>request<ApiReview>(`/admin/reviews/${id}`,json('PUT',{status})),
   deleteReview:(id:string)=>request<void>(`/admin/reviews/${id}`,{method:'DELETE'}),
-  adminStock:()=>request<Array<{product_id:string;name:string;category:string;stock:number;low_stock:boolean}>>('/admin/stock'),
   updateOrder:(id:string,order_status:string)=>request<ApiOrder>(`/admin/orders/${id}/status`,json('PUT',{order_status})),
-  updateStock:(id:string,stock:number)=>request<ApiProduct>(`/admin/products/${id}/stock?stock=${stock}`,{method:'PATCH'}),
-  updateVariantStock:(id:string,stock:number)=>request<ApiProduct>(`/admin/variants/${id}/stock?stock=${stock}`,{method:'PATCH'}),
 };
 export type ApiUser={id:string;name:string;email:string;phone:string|null;role:string;created_at:string};
 export type ApiReview={id:string;user_id:string;product_id:string;rating:number;review:string;status:string;created_at:string;updated_at:string};
 export type ApiContact={id:string;name:string;email:string;phone:string|null;subject:string;message:string;status:string;created_at:string};
 export type ShippingInput={shipping_name:string;shipping_phone:string;shipping_email:string;address:string;city:string;state:string;postal_code:string;country:string};
-export type ProductWrite={name:string;slug:string;description:string;category:string;price:number;stock:number;image:string;active:boolean;variants:Array<{weight:string;price:number;stock:number;active:boolean}>};
+export type ProductWrite={name:string;slug:string;description:string;category:string;price:number;image:string;active:boolean;variants:Array<{weight:string;price:number;active:boolean}>};
 export type CategoryRecord={id:string;name:string;slug:string;description:string;image:string;active:boolean};
 export type CategoryWrite={name:string;slug:string;description:string;image:string;active:boolean};

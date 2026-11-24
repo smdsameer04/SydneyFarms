@@ -1,10 +1,10 @@
-"""Database-backed inventory reservations for pending payment orders."""
+"""Expire pending payment checkouts without managing inventory quantities."""
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, joinedload
 
-from app.models import Order, OrderStatus, PaymentAttempt, PaymentStatus, Product, ProductVariant
+from app.models import Order, OrderStatus, PaymentAttempt, PaymentStatus
 from app.core.config import get_settings
 
 
@@ -21,7 +21,7 @@ def reservation_is_expired(order: Order, *, now: datetime | None = None) -> bool
 
 
 def release_order_reservation(db: Session, order: Order, *, attempt_status: str = "expired") -> bool:
-    """Release once by transitioning pending payment state before restoring inventory."""
+    """Close an unpaid checkout once; inventory is not tracked by the application."""
     if order.payment_status != PaymentStatus.pending:
         return False
     order.payment_status = PaymentStatus.failed
@@ -30,13 +30,6 @@ def release_order_reservation(db: Session, order: Order, *, attempt_status: str 
         attempt = db.scalar(select(PaymentAttempt).where(PaymentAttempt.provider_order_id == order.payment_order_id).with_for_update())
         if attempt and attempt.status == "pending":
             attempt.status = attempt_status
-    for item in sorted(order.items, key=lambda row: row.variant_id):
-        variant = db.scalar(select(ProductVariant).where(ProductVariant.id == item.variant_id).with_for_update())
-        product = db.scalar(select(Product).where(Product.id == item.product_id).with_for_update())
-        if variant:
-            variant.stock += item.quantity
-        if product:
-            product.stock += item.quantity
     return True
 
 

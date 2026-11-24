@@ -9,7 +9,7 @@ BASE = {
     "database_url": "postgresql+psycopg://app:secret@db.example.com/farms",
     "jwt_secret_key": "a-production-secret-that-is-over-thirty-two-characters",
     "cors_origins": ["https://shop.example.com"],
-    "razorpay_key_id": "rzp_test_dummy_key_id",
+    "razorpay_key_id": "rzp_live_dummy_key_id",
     "razorpay_key_secret": "provider-secret",
     "razorpay_webhook_secret": "webhook-secret",
     "smtp_host": "smtp.example.com",
@@ -47,6 +47,21 @@ def test_only_supported_app_environments_are_accepted():
         assert Settings(_env_file=None, jwt_secret_key="a" * 40, app_env=environment).app_env == environment
     with pytest.raises(ValidationError):
         Settings(_env_file=None, jwt_secret_key="a" * 40, app_env="staging")
+
+
+def test_app_env_is_required_and_cannot_be_empty(monkeypatch):
+    monkeypatch.delenv("APP_ENV", raising=False)
+    with pytest.raises(ValidationError) as missing:
+        Settings(_env_file=None, jwt_secret_key="a" * 40)
+    assert "APP_ENV must be explicitly set" in str(missing.value)
+    assert "a" * 40 not in str(missing.value)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, jwt_secret_key="a" * 40, app_env="")
+
+
+def test_explicit_development_configuration_remains_available():
+    settings = Settings(_env_file=None, jwt_secret_key="a" * 40, app_env="development")
+    assert settings.app_env == "development"
 
 
 def test_api_docs_default_to_nonproduction_environments():

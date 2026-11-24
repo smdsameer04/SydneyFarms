@@ -10,6 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 os.environ.setdefault("JWT_SECRET_KEY", "test-only-signing-key-do-not-use-outside-test-suite")
+os.environ.setdefault("APP_ENV", "test")
 if os.getenv("RUN_POSTGRES_INTEGRATION") != "1":
     os.environ.setdefault("DATABASE_URL", "sqlite:///./test-unused.db")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

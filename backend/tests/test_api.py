@@ -86,10 +86,12 @@ def test_customer_cannot_access_another_users_cart(client, customer_headers, db_
     assert first != second
 
 
-def test_cart_rejects_quantity_over_stock(client, customer_headers, product_ids):
+def test_cart_quantity_is_not_limited_by_disabled_stock_tracking(client, customer_headers, product_ids):
     product_id, variant_id = product_ids
     response = client.post("/api/cart/items", headers=customer_headers, json={"product_id": product_id, "variant_id": variant_id, "quantity": 4})
-    assert response.status_code == 409
+    assert response.status_code == 200
+    assert response.json()["items"][0]["quantity"] == 4
+    assert "stock" not in response.json()["items"][0]
 
 
 def test_legacy_order_endpoint_cannot_bypass_payment_checkout(client, customer_headers, product_ids):
@@ -155,7 +157,7 @@ def test_validation_errors_do_not_echo_submitted_password(client):
     assert secret not in response.text
 
 
-def test_admin_product_crud_and_variant_stock(client, admin_headers, customer_headers):
+def test_admin_product_crud_has_no_stock_management(client, admin_headers, customer_headers):
     payload = {"name":"Farm Cucumbers","slug":"farm-cucumbers","description":"Crisp cucumbers","category":"Vegetables","price":35,"stock":12,"image":"https://example.com/cucumber.jpg","active":True,"variants":[{"weight":"500 g","price":35,"stock":8},{"weight":"1 kg","price":65,"stock":4}]}
     assert client.post("/api/admin/products", headers=customer_headers, json=payload).status_code == 403
     created = client.post("/api/admin/products", headers=admin_headers, json=payload)
@@ -165,9 +167,9 @@ def test_admin_product_crud_and_variant_stock(client, admin_headers, customer_he
     variant_id = product["variants"][1]["id"]
     changed = {**payload, "description":"Updated cucumber description"}
     assert client.put(f"/api/admin/products/{product['id']}", headers=admin_headers, json=changed).json()["description"] == changed["description"]
-    stock = client.patch(f"/api/admin/variants/{variant_id}/stock?stock=9", headers=admin_headers)
-    assert stock.status_code == 200
-    assert next(v for v in stock.json()["variants"] if v["id"] == variant_id)["stock"] == 9
+    assert "stock" not in product
+    assert "stock" not in product["variants"][0]
+    assert client.patch(f"/api/admin/variants/{variant_id}/stock?stock=9", headers=admin_headers).status_code == 404
     assert client.delete(f"/api/admin/products/{product['id']}", headers=admin_headers).status_code == 204
     archived = next(p for p in client.get("/api/admin/products", headers=admin_headers).json() if p["id"] == product["id"])
     assert archived["active"] is False

@@ -39,7 +39,6 @@ class AuthOut(BaseModel):
 class VariantInput(BaseModel):
     weight: str = Field(min_length=1, max_length=80)
     price: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
-    stock: int = Field(ge=0)
     active: bool = True
 
 
@@ -47,7 +46,6 @@ class VariantOut(ORMModel):
     id: str
     weight: str
     price: Decimal
-    stock: int
     active: bool
 
 
@@ -57,7 +55,6 @@ class ProductInput(BaseModel):
     description: str = Field(default="", max_length=10000)
     category: CategoryName
     price: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
-    stock: int = Field(ge=0)
     image: str = Field(default="", max_length=1000)
     active: bool = True
     variants: list[VariantInput] = Field(default_factory=list)
@@ -70,7 +67,6 @@ class ProductOut(ORMModel):
     description: str
     category: str
     price: Decimal
-    stock: int
     image: str
     active: bool
     created_at: datetime
@@ -116,15 +112,34 @@ class CartLineOut(BaseModel):
     quantity: int
     price: Decimal
     subtotal: Decimal
-    stock: int
 
 
 class CartOut(BaseModel):
     id: str
     items: list[CartLineOut]
     subtotal: Decimal
+    delivery_charge: Decimal | None
+    total: Decimal | None
+
+
+class DeliveryQuoteOut(BaseModel):
+    subtotal: Decimal
     delivery_charge: Decimal
     total: Decimal
+    note: str | None = None
+
+
+class DeliveryCheckInput(BaseModel):
+    slug: str = Field(min_length=2, max_length=200)
+    postal_code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
+    city: str = Field(default="", max_length=120)
+    state: str = Field(default="", max_length=120)
+    country: str = Field(default="India", max_length=100)
+
+
+class DeliveryCheckOut(BaseModel):
+    eligible: bool
+    message: str
 
 
 class ShippingInput(BaseModel):
