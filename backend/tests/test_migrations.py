@@ -50,7 +50,7 @@ def test_migration_history_has_one_head_and_ini_is_present():
 
     assert config.config_file_name
     assert len(scripts.get_heads()) == 1
-    assert scripts.get_current_head() == "c71a2f9d8e40"
+    assert scripts.get_current_head() == "d84f62a1b903"
 
 
 def test_upgrade_head_initializes_all_models_and_is_safe_to_retry(tmp_path, monkeypatch):
@@ -69,7 +69,7 @@ def test_upgrade_head_initializes_all_models_and_is_safe_to_retry(tmp_path, monk
         expected_tables = {
             "users", "categories", "products", "product_variants", "carts", "cart_items",
             "orders", "order_items", "reviews", "contact_messages", "payment_webhook_events",
-            "payment_attempts", "email_notifications", "alembic_version",
+            "payment_attempts", "email_notifications", "phone_otp_challenges", "alembic_version",
         }
         assert expected_tables <= set(inspect(engine).get_table_names())
 
@@ -79,7 +79,48 @@ def test_upgrade_head_initializes_all_models_and_is_safe_to_retry(tmp_path, monk
         command.upgrade(config, "head")
         with engine.connect() as connection:
             assert connection.execute(text("SELECT name FROM categories WHERE id = 'keep-me'")).scalar_one() == "Vegetables"
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "c71a2f9d8e40"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "d84f62a1b903"
+        engine.dispose()
+    finally:
+        get_settings.cache_clear()
+
+
+def test_catalogue_migration_updates_existing_records_without_deleting_variants(tmp_path, monkeypatch):
+    from app.core.config import get_settings
+
+    database_file = tmp_path / "catalogue-migration.sqlite3"
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{database_file.as_posix()}")
+    monkeypatch.setenv("JWT_SECRET_KEY", "migration-test-secret-value-long-enough")
+    get_settings.cache_clear()
+    try:
+        config = Config("alembic.ini")
+        command.upgrade(config, "c71a2f9d8e40")
+        engine = create_engine(f"sqlite:///{database_file.as_posix()}")
+        with engine.begin() as connection:
+            for product_id, slug, name, price in (
+                ("fresh-id", "anjeer-figs", "Fresh Anjeer", "200.00"),
+                ("dried-id", "dried-anjeer", "Dried Anjeer", "1000.00"),
+            ):
+                connection.execute(text("""INSERT INTO products (id,name,slug,description,category,price,stock,image,active)
+                    VALUES (:id,:name,:slug,'Figs','Fruits',:price,0,'old-image',1)"""),
+                    {"id": product_id, "name": name, "slug": slug, "price": price})
+            connection.execute(text("""INSERT INTO product_variants (id,product_id,weight,price,stock,active)
+                VALUES ('fresh-half','fresh-id','0.5 kg',100,0,1), ('dried-half','dried-id','500 g',500,0,1),
+                       ('dried-kilo','dried-id','1 kg',1000,0,1)"""))
+        command.upgrade(config, "head")
+        with engine.connect() as connection:
+            fresh = connection.execute(text("SELECT price,image FROM products WHERE id='fresh-id'")).one()
+            dried = connection.execute(text("SELECT price,image FROM products WHERE id='dried-id'")).one()
+            assert (float(fresh.price), fresh.image) == (200.0, "/products/fresh-anjeer.jpg")
+            assert (float(dried.price), dried.image) == (900.0, "/products/dried-anjeer.jpg")
+            variants = connection.execute(text("SELECT id,product_id,weight,price,active FROM product_variants ORDER BY id")).all()
+            assert len(variants) == 4
+            assert next(row for row in variants if row.id == "fresh-half").active == 0
+            assert next(row for row in variants if row.id == "dried-half").active == 0
+            dried_kilo = next(row for row in variants if row.id == "dried-kilo")
+            assert dried_kilo.active == 1 and float(dried_kilo.price) == 900.0
+            assert next(row for row in variants if row.product_id == "fresh-id" and row.active == 1).weight == "1 kg"
         engine.dispose()
     finally:
         get_settings.cache_clear()

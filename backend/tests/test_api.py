@@ -274,6 +274,29 @@ def test_order_status_email_is_recorded_with_the_status_change(client, admin_hea
     assert notification.status == "pending" and notification.attempt_count == 0
 
 
+def test_admin_order_status_update_persists_and_customer_can_track_it(client, admin_headers, customer_headers, db_session):
+    from decimal import Decimal
+    from app.models import Order, OrderStatus, PaymentStatus, User
+    customer = db_session.query(User).filter_by(email="customer@example.com").one()
+    order = Order(user_id=customer.id, order_number="SF-TRACK-TEST", subtotal=Decimal("900.00"),
+        delivery_charge=Decimal("120.00"), total=Decimal("1020.00"), payment_status=PaymentStatus.paid,
+        order_status=OrderStatus.confirmed, shipping_name=customer.name, shipping_phone=customer.phone,
+        shipping_email=customer.email, address="1 Test Lane", city="Kurnool", state="Andhra Pradesh",
+        postal_code="518001", country="India")
+    db_session.add(order)
+    db_session.commit()
+    changed = client.put(f"/api/admin/orders/{order.id}/status", headers=admin_headers,
+                         json={"order_status": "shipped"})
+    assert changed.status_code == 200 and changed.json()["order_status"] == "shipped"
+    db_session.refresh(order)
+    assert order.order_status == OrderStatus.shipped
+    listed = client.get("/api/orders", headers=customer_headers)
+    assert listed.status_code == 200
+    assert next(item for item in listed.json() if item["id"] == order.id)["order_status"] == "shipped"
+    details = client.get(f"/api/orders/{order.id}", headers=customer_headers)
+    assert details.status_code == 200 and details.json()["delivery_charge"] == "120.00"
+
+
 def test_removed_categories_are_rejected(client, admin_headers):
     products = client.get("/api/products").json()["items"]
     assert all(p["category"].casefold() not in {"grains", "farm essentials", "organic"} for p in products)

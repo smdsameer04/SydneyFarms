@@ -43,7 +43,7 @@ const json=(method:string,data?:unknown):RequestInit=>({method,...(data===undefi
 
 export function toUiProduct(p:ApiProduct):UiProduct{
   const variants=p.variants?.filter(v=>v.active) || [];
-  const variant=(p.slug==='anjeer-figs'&&variants.find(v=>v.weight.replace(/\s/g,'').toLowerCase()==='0.5kg')) || variants[0] || p.variants?.[0];
+  const variant=(['anjeer-figs','dried-anjeer'].includes(p.slug)&&variants.find(v=>v.weight.replace(/\s/g,'').toLowerCase()==='1kg')) || variants[0] || p.variants?.[0];
   return {...p,price:Number(variant?.price ?? p.price),desc:p.description,unit:variant?.weight ?? 'Standard',rating:Number(p.rating||0)};
 }
 export const api={
@@ -52,6 +52,8 @@ export const api={
   categories:()=>request<Array<{id:string;name:string;slug:string;description:string;image:string;active:boolean}>>('/categories'),
   register:(data:{name:string;email:string;password:string;phone?:string})=>request<{user:ApiUser}>('/auth/register',json('POST',data)),
   login:(data:{email:string;password:string})=>request<{user:ApiUser}>('/auth/login',json('POST',data)),
+  requestPhoneOtp:(phone:string)=>request<{challenge_id:string;detail:string;cooldown_seconds:number}>('/auth/otp/request',json('POST',{phone})),
+  verifyPhoneOtp:(challenge_id:string,code:string)=>request<{user:ApiUser}>('/auth/otp/verify',json('POST',{challenge_id,code})),
   logout:()=>request<{detail:string}>('/auth/logout',json('POST')),
   me:()=>request<ApiUser>('/auth/me'),
   cart:()=>request<ApiCart>('/cart'),

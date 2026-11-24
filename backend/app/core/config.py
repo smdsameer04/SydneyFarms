@@ -32,6 +32,12 @@ class Settings(BaseSettings):
     registration_rate_window_seconds: int = Field(default=3600, ge=1, le=86400)
     contact_rate_limit: int = Field(default=5, ge=1, le=1000)
     contact_rate_window_seconds: int = Field(default=3600, ge=1, le=86400)
+    otp_rate_limit: int = Field(default=3, ge=1, le=100)
+    otp_rate_window_seconds: int = Field(default=3600, ge=1, le=86400)
+    otp_hmac_secret: str | None = None
+    twilio_account_sid: str | None = None
+    twilio_auth_token: str | None = None
+    twilio_from_number: str | None = None
     fresh_anjeer_serviceable_pin_codes: Annotated[list[str], NoDecode] = Field(default_factory=list)
     dried_anjeer_serviceable_pin_codes: Annotated[list[str], NoDecode] = Field(default_factory=list)
     kurnool_city_pin_codes: Annotated[list[str], NoDecode] = Field(default_factory=list)
@@ -125,6 +131,10 @@ class Settings(BaseSettings):
             raise ValueError("SMTP_HOST and SMTP_FROM_EMAIL are required outside development/test")
         if bool(self.smtp_username) != bool(self.smtp_password):
             raise ValueError("SMTP_USERNAME and SMTP_PASSWORD must be configured together")
+        if bool(self.twilio_account_sid) != bool(self.twilio_auth_token) or bool(self.twilio_account_sid) != bool(self.twilio_from_number):
+            raise ValueError("TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER must be configured together")
+        if self.twilio_account_sid and (not self.otp_hmac_secret or len(self.otp_hmac_secret) < 32):
+            raise ValueError("OTP_HMAC_SECRET must contain at least 32 characters when SMS OTP is enabled")
         return self
 
 

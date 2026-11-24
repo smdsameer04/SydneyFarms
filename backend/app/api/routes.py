@@ -1,8 +1,14 @@
 import secrets
+import hashlib
+import hmac
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import func, or_, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.auth import (CSRF_COOKIE, clear_session, csrf_cookie_options, csrf_token, get_current_user,
@@ -11,12 +17,12 @@ from app.core.config import get_settings
 from app.db.session import get_db
 from app.delivery import DeliveryItem, DeliveryRuleUnavailable, calculate_delivery, check_product_serviceability
 from app.email_service import notify_contact_admin, notify_order_status
-from app.models import (Cart, CartItem, Category, ContactMessage, EmailNotification, Order, OrderItem, OrderStatus,
+from app.models import (Cart, CartItem, Category, ContactMessage, EmailNotification, Order, OrderItem, OrderStatus, PhoneOtpChallenge,
                         PaymentStatus, Product, ProductVariant, Review, ReviewStatus, Role, User)
 from app.reservations import release_order_reservation
 from app.security import public_route_limit
 from app.schemas import (CartItemAdd, CartItemUpdate, CartLineOut, CartOut, CategoryInput, CategoryOut,
-                         ContactCreate, ContactOut, ContactStatusInput, LoginInput, OrderOut,
+                         ContactCreate, ContactOut, ContactStatusInput, LoginInput, OtpRequestInput, OtpVerifyInput, OrderOut,
                          OrderStatusInput, PageProducts, ProductInput, ProductOut, ReviewCreate,
                          ReviewOut, ReviewStatusInput, ShippingInput, DeliveryQuoteOut, DeliveryCheckInput,
                          DeliveryCheckOut, AuthOut, UserCreate, UserOut)
@@ -24,8 +30,8 @@ from app.schemas import (CartItemAdd, CartItemUpdate, CartLineOut, CartOut, Cate
 router = APIRouter(prefix="/api")
 admin_router = APIRouter(prefix="/admin", dependencies=[Depends(require_admin)])
 ZERO = Decimal("0.00")
-FREE_DELIVERY_AT = Decimal("499.00")
-DELIVERY_CHARGE = Decimal("40.00")
+FREE_DELIVERY_ABOVE = Decimal("2000.00")
+DELIVERY_CHARGE = Decimal("120.00")
 BLOCKED_CATEGORIES = {"grains", "farm essentials", "farm-essentials", "organic"}
 
 
@@ -35,7 +41,28 @@ def _safe_category(value: str) -> str:
     return value
 
 
+def _validate_catalogue_product(payload: ProductInput) -> None:
+    fixed = {"anjeer-figs": Decimal("200.00"), "dried-anjeer": Decimal("900.00")}
+    expected = fixed.get(payload.slug)
+    if expected is None:
+        return
+    variants = [variant for variant in payload.variants if variant.active]
+    valid_weight = lambda value: value.strip().casefold().replace(" ", "") in {"1kg", "1000g", "1000gm", "1000grams"}
+    if payload.price != expected or len(variants) != 1 or not valid_weight(variants[0].weight) or variants[0].price != expected:
+        raise HTTPException(status_code=422, detail=f"{payload.name} must be sold as one 1 kg unit at ₹{expected}/kg.")
+
+
+def _validate_catalogue_variant(product: Product, variant: ProductVariant) -> None:
+    expected = {"anjeer-figs": Decimal("200.00"), "dried-anjeer": Decimal("900.00")}.get(product.slug)
+    if expected is None:
+        return
+    weight = variant.weight.strip().casefold().replace(" ", "")
+    if weight not in {"1kg", "1000g", "1000gm", "1000grams"} or variant.price != expected or product.price != expected:
+        raise HTTPException(status_code=409, detail=f"{product.name} is sold in whole 1 kg units at ₹{expected}/kg. Refresh your cart.")
+
+
 def _make_product(db: Session, payload: ProductInput) -> Product:
+    _validate_catalogue_product(payload)
     _safe_category(payload.category)
     data = payload.model_dump(exclude={"variants"})
     product = Product(**data)
@@ -69,10 +96,7 @@ def _cart_output(cart: Cart) -> CartOut:
         lines.append(CartLineOut(id=row.id, product_id=row.product_id, variant_id=row.variant_id,
             product_name=row.product.name, slug=row.product.slug, image=row.product.image,
             weight=row.variant.weight, quantity=row.quantity, price=price, subtotal=line))
-    if any(row.product.slug in {"anjeer-figs", "dried-anjeer"} for row in cart.items):
-        delivery = None
-    else:
-        delivery = ZERO if subtotal == ZERO or subtotal >= FREE_DELIVERY_AT else DELIVERY_CHARGE
+    delivery = ZERO if subtotal == ZERO or subtotal > FREE_DELIVERY_ABOVE else DELIVERY_CHARGE
     return CartOut(id=cart.id, items=lines, subtotal=subtotal, delivery_charge=delivery,
                    total=subtotal + delivery if delivery is not None else None)
 
@@ -120,6 +144,130 @@ def login(payload: LoginInput, request: Request, response: Response, _: str = De
     user = db.scalar(select(User).where(User.email == payload.email.lower()))
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Email or password is incorrect", headers={"WWW-Authenticate": "Bearer"})
+    issue_session(request, response, user)
+    return AuthOut(user=user)
+
+
+def _normalize_indian_phone(value: str) -> str | None:
+    digits = re.sub(r"\D", "", value)
+    if len(digits) == 10:
+        digits = "91" + digits
+    if len(digits) == 12 and digits.startswith("91"):
+        return "+" + digits
+    return None
+
+
+def _otp_digest(secret: str, value: str) -> str:
+    return hmac.new(secret.encode(), value.encode(), hashlib.sha256).hexdigest()
+
+
+def _send_sms_otp(phone: str, code: str) -> None:
+    """Deliver OTP using Twilio; credentials and response bodies are never logged."""
+    import httpx
+
+    settings = get_settings()
+    if not all((settings.twilio_account_sid, settings.twilio_auth_token, settings.twilio_from_number,
+                settings.otp_hmac_secret)):
+        raise RuntimeError("SMS OTP provider is not configured")
+    url = f"https://api.twilio.com/2010-04-01/Accounts/{settings.twilio_account_sid}/Messages.json"
+    try:
+        response = httpx.post(url, auth=(settings.twilio_account_sid, settings.twilio_auth_token),
+                              data={"To": phone, "From": settings.twilio_from_number,
+                                    "Body": f"Your Sydney Farms sign-in code is {code}. It expires in 5 minutes."},
+                              timeout=10)
+        response.raise_for_status()
+    except Exception as exc:
+        raise RuntimeError("SMS OTP delivery failed") from exc
+
+
+@router.post("/auth/otp/request", status_code=202,
+             dependencies=[Depends(public_route_limit("otp"))])
+def request_phone_otp(payload: OtpRequestInput, request: Request, _: str = Depends(require_csrf),
+                      db: Session = Depends(get_db)):
+    settings = get_settings()
+    phone = _normalize_indian_phone(payload.phone)
+    if not phone:
+        raise HTTPException(status_code=422, detail="Enter a valid Indian mobile number.")
+    if not all((settings.twilio_account_sid, settings.twilio_auth_token, settings.twilio_from_number,
+                settings.otp_hmac_secret)):
+        raise HTTPException(status_code=503, detail="Mobile sign-in is temporarily unavailable.")
+
+    phone_hash = _otp_digest(settings.otp_hmac_secret, phone)
+    recent = db.scalar(select(PhoneOtpChallenge).where(PhoneOtpChallenge.phone_hash == phone_hash).with_for_update())
+    generic = {"detail": "If this number has an account, a sign-in code will be sent.", "cooldown_seconds": 60}
+    if recent and recent.created_at:
+        created_at = recent.created_at.replace(tzinfo=timezone.utc) if recent.created_at.tzinfo is None else recent.created_at
+        if created_at > datetime.now(timezone.utc) - timedelta(seconds=60):
+            return {"challenge_id": recent.id, **generic}
+        if recent.consumed_at is None:
+            recent.consumed_at = datetime.now(timezone.utc)
+
+    candidates = db.scalars(select(User).where(User.phone.is_not(None))).all()
+    matches = [user for user in candidates if user.role == Role.customer and _normalize_indian_phone(user.phone or "") == phone]
+    if len(matches) != 1:
+        return {"challenge_id": str(uuid.uuid4()), **generic}
+
+    now = datetime.now(timezone.utc)
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    if recent:
+        recent.user_id = matches[0].id
+        recent.code_hash = _otp_digest(settings.otp_hmac_secret, f"{phone}:{code}")
+        recent.expires_at = now + timedelta(minutes=5)
+        recent.attempts = 0
+        recent.consumed_at = None
+        recent.created_at = now
+        challenge = recent
+    else:
+        challenge = PhoneOtpChallenge(user_id=matches[0].id, phone_hash=phone_hash,
+                                     code_hash=_otp_digest(settings.otp_hmac_secret, f"{phone}:{code}"),
+                                     expires_at=now + timedelta(minutes=5), created_at=now)
+        db.add(challenge)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        # Concurrent first-time requests can race the unique phone-hash row;
+        # only the transaction that created the row is allowed to send.
+        return {"challenge_id": str(uuid.uuid4()), **generic}
+    try:
+        _send_sms_otp(phone, code)
+    except RuntimeError:
+        # Keep a failed-send challenge unusable and avoid logging provider details.
+        challenge.consumed_at = datetime.now(timezone.utc)
+        db.commit()
+        raise HTTPException(status_code=503, detail="The sign-in code could not be sent. Please try again later.")
+    return {"challenge_id": challenge.id, **generic}
+
+
+@router.post("/auth/otp/verify", response_model=AuthOut,
+             dependencies=[Depends(public_route_limit("otp"))])
+def verify_phone_otp(payload: OtpVerifyInput, request: Request, response: Response,
+                     _: str = Depends(require_csrf), db: Session = Depends(get_db)):
+    settings = get_settings()
+    challenge = db.scalar(select(PhoneOtpChallenge).where(PhoneOtpChallenge.id == payload.challenge_id).with_for_update())
+    now = datetime.now(timezone.utc)
+    if not challenge:
+        raise HTTPException(status_code=401, detail="The code is invalid or expired. Request a new code.")
+    if challenge.consumed_at is not None:
+        raise HTTPException(status_code=409, detail="This code has already been used. Request a new code.")
+    expires_at = challenge.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at <= now:
+        raise HTTPException(status_code=401, detail="The code has expired. Request a new code.")
+    if challenge.attempts >= 5:
+        raise HTTPException(status_code=429, detail="Too many incorrect codes. Request a new code.")
+    candidates = db.scalars(select(User).where(User.id == challenge.user_id)).all()
+    # Recompute using the account's normalized number; only the keyed digest is stored.
+    user = candidates[0] if candidates else None
+    phone = _normalize_indian_phone(user.phone or "") if user else None
+    expected = _otp_digest(settings.otp_hmac_secret or "", f"{phone}:{payload.code}") if phone else ""
+    if not user or not phone or not hmac.compare_digest(expected, challenge.code_hash):
+        challenge.attempts += 1
+        db.commit()
+        raise HTTPException(status_code=401, detail="The code is invalid or expired.")
+    challenge.consumed_at = now
+    db.commit()
     issue_session(request, response, user)
     return AuthOut(user=user)
 
@@ -234,6 +382,7 @@ def add_cart_item(payload: CartItemAdd, user: User = Depends(get_current_user), 
     variant = db.scalar(select(ProductVariant).options(joinedload(ProductVariant.product)).where(ProductVariant.id == payload.variant_id, ProductVariant.active.is_(True)))
     if not variant or not variant.product.active or variant.product_id != payload.product_id:
         raise HTTPException(status_code=404, detail="Available product variant not found")
+    _validate_catalogue_variant(variant.product, variant)
     cart = _cart_for(db, user)
     row = db.scalar(select(CartItem).where(CartItem.cart_id == cart.id, CartItem.variant_id == variant.id))
     quantity = (row.quantity if row else 0) + payload.quantity
@@ -249,9 +398,10 @@ def add_cart_item(payload: CartItemAdd, user: User = Depends(get_current_user), 
 @router.put("/cart/items/{item_id}", response_model=CartOut)
 def update_cart_item(item_id: str, payload: CartItemUpdate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     cart = _cart_for(db, user)
-    row = db.scalar(select(CartItem).where(CartItem.id == item_id, CartItem.cart_id == cart.id).options(joinedload(CartItem.variant)))
+    row = db.scalar(select(CartItem).where(CartItem.id == item_id, CartItem.cart_id == cart.id).options(joinedload(CartItem.variant), joinedload(CartItem.product)))
     if not row:
         raise HTTPException(status_code=404, detail="Cart item not found")
+    _validate_catalogue_variant(row.product, row.variant)
     row.quantity = payload.quantity
     row.price = row.variant.price
     db.commit()
@@ -372,6 +522,7 @@ def update_product(product_id: str, payload: ProductInput, db: Session = Depends
     product = db.get(Product, product_id)
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
+    _validate_catalogue_product(payload)
     _safe_category(payload.category)
     if db.scalar(select(Product.id).where(Product.slug == payload.slug, Product.id != product_id)):
         raise HTTPException(status_code=409, detail="A product with this slug already exists")

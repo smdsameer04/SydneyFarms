@@ -23,6 +23,15 @@ class LoginInput(BaseModel):
     password: str = Field(min_length=8, max_length=128)
 
 
+class OtpRequestInput(BaseModel):
+    phone: str = Field(min_length=10, max_length=16)
+
+
+class OtpVerifyInput(BaseModel):
+    challenge_id: str = Field(min_length=36, max_length=36)
+    code: str = Field(pattern=r"^\d{6}$")
+
+
 class UserOut(ORMModel):
     id: str
     name: str

@@ -143,6 +143,12 @@ def create_payment_order(payload: ShippingInput, user: User = Depends(get_curren
         if not variant or not product or not product.active or not variant.active:
             db.rollback()
             raise HTTPException(status_code=409, detail="A product in your cart is no longer available")
+        from app.api.routes import _validate_catalogue_variant
+        try:
+            _validate_catalogue_variant(product, variant)
+        except HTTPException as exc:
+            db.rollback()
+            raise exc
         price = variant.price
         line_total = price * line.quantity
         subtotal += line_total

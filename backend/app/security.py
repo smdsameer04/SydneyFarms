@@ -46,6 +46,7 @@ def public_route_limit(endpoint: str):
             "login": (settings.login_rate_limit, settings.login_rate_window_seconds),
             "registration": (settings.registration_rate_limit, settings.registration_rate_window_seconds),
             "contact": (settings.contact_rate_limit, settings.contact_rate_window_seconds),
+            "otp": (settings.otp_rate_limit, settings.otp_rate_window_seconds),
         }[endpoint]
         client = request.client.host if request.client else "unknown"
         retry_after = request.app.state.rate_limiter.check(request.url.path, client, limit, window)

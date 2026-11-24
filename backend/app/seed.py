@@ -1,5 +1,4 @@
 import argparse
-import argparse
 import os
 import secrets
 
@@ -22,8 +21,8 @@ PRODUCTS = [
     ("Fresh Apples", "fresh-apples", "Crisp, juicy apples selected for a perfect bite.", "Fruits", 120, "1 kg", "photo-1560806887-1e4cd0b6cbd6"),
     ("Farm Fresh Milk", "farm-fresh-milk", "Creamy goodness from our own dairy.", "Dairy", 65, "1 L", "photo-1563636619-e9143da7973b"),
     ("Sweet Oranges", "sweet-oranges", "Bright, fragrant citrus bursting with natural sweetness.", "Fruits", 95, "1 kg", "photo-1547514701-42782101795e"),
-    ("Fresh Anjeer", "anjeer-figs", "Fresh anjeer, cultivated with a focus on quality, freshness, and careful cultivation. ₹200 per kg; minimum order 2 kg in 0.5 kg increments.", "Fruits", 200, "0.5 kg", "photo-1490474418585-ba9bad8fd0ea"),
-    ("Dried Anjeer", "dried-anjeer", "Dried anjeer from Sydney Farms.", "Fruits", 1000, "1 kg", "photo-1490474418585-ba9bad8fd0ea"),
+    ("Fresh Anjeer", "anjeer-figs", "Fresh Anjeer, sold in whole 1 kg units at ₹200 per kg.", "Fruits", 200, "1 kg", "photo-1490474418585-ba9bad8fd0ea"),
+    ("Dried Anjeer", "dried-anjeer", "Dried Anjeer, sold in whole 1 kg units at ₹900 per kg.", "Fruits", 900, "1 kg", "photo-1490474418585-ba9bad8fd0ea"),
 ]
 
 
@@ -33,7 +32,11 @@ def seed_database(db: Session, *, catalog_only: bool = False) -> None:
             db.add(Category(name=name, slug=slug, description=description, image=image, active=True))
     db.flush()
     for name, slug, description, category, price, weight, image_id in PRODUCTS:
-        variant_price = 100 if slug == "anjeer-figs" else price
+        variant_price = price
+        product_image = {
+            "anjeer-figs": "/products/fresh-anjeer.jpg",
+            "dried-anjeer": "/products/dried-anjeer.jpg",
+        }.get(slug, f"https://images.unsplash.com/{image_id}?auto=format&fit=crop&w=900&q=85")
         existing = db.scalar(select(Product).where(Product.slug == slug))
         if existing:
             # These owner-confirmed Anjeer prices supersede the earlier Fresh Anjeer
@@ -45,9 +48,21 @@ def seed_database(db: Session, *, catalog_only: bool = False) -> None:
             product.description = description
             product.category = category
             product.price = price
-            product.image = f"https://images.unsplash.com/{image_id}?auto=format&fit=crop&w=900&q=85"
+            product.image = product_image
             product.active = True
             variants = db.scalars(select(ProductVariant).where(ProductVariant.product_id == product.id).order_by(ProductVariant.id)).all()
+            if slug in {"anjeer-figs", "dried-anjeer"}:
+                unit = next((variant for variant in variants if variant.weight.strip().casefold().replace(" ", "") in {"1kg", "1000g", "1000gm", "1000grams"}), None)
+                if unit is None:
+                    unit = ProductVariant(product_id=product.id, weight="1 kg", price=price, active=True)
+                    db.add(unit)
+                else:
+                    unit.price = price
+                    unit.active = True
+                for variant in variants:
+                    if variant.id != unit.id:
+                        variant.active = False
+                continue
             if variants:
                 variants[0].weight = weight
                 variants[0].price = variant_price
@@ -58,7 +73,7 @@ def seed_database(db: Session, *, catalog_only: bool = False) -> None:
                 db.add(ProductVariant(product_id=product.id, weight=weight, price=variant_price, active=True))
             continue
         product = Product(name=name, slug=slug, description=description, category=category,
-                          price=price, image=f"https://images.unsplash.com/{image_id}?auto=format&fit=crop&w=900&q=85", active=True)
+                          price=price, image=product_image, active=True)
         db.add(product)
         db.flush()
         db.add(ProductVariant(product_id=product.id, weight=weight, price=variant_price, active=True))

@@ -1,6 +1,8 @@
 import hashlib
 import hmac
 import json
+from types import SimpleNamespace
+import pytest
 from fastapi import HTTPException
 
 from app.api.payments import get_gateway
@@ -47,8 +49,18 @@ def setup_gateway(app):
 
 
 def shipping():
-    return {"shipping_name": "Test Customer", "shipping_phone": "+61000000000", "shipping_email": "customer@example.com",
-            "address": "1 Farm Road", "city": "Sydney", "state": "NSW", "postal_code": "2000", "country": "Australia"}
+    return {"shipping_name": "Test Customer", "shipping_phone": "+919876543210", "shipping_email": "customer@example.com",
+            "address": "1 Farm Road", "city": "Kurnool", "state": "Andhra Pradesh", "postal_code": "518001", "country": "India"}
+
+
+@pytest.fixture(autouse=True)
+def configured_delivery_test_pins(monkeypatch):
+    from app import delivery
+    monkeypatch.setattr(delivery, "get_settings", lambda: SimpleNamespace(
+        fresh_anjeer_serviceable_pin_codes=["518001"],
+        dried_anjeer_serviceable_pin_codes=["518001"],
+        kurnool_city_pin_codes=["518001"],
+    ))
 
 
 def signature(gateway, order_id, payment_id):
@@ -73,7 +85,7 @@ def test_payment_creation_uses_database_prices_without_changing_stock(client, cu
     response = client.post("/api/payments/create-order", headers=customer_headers, json=shipping())
     assert response.status_code == 201, response.text
     body = response.json()
-    assert body["amount"] == gateway.amount == 20000
+    assert body["amount"] == gateway.amount == 28000  # ₹160 merchandise + ₹120 delivery
     assert body["order"]["subtotal"] == "160.00"
     assert body["order"]["payment_status"] == "pending"
     assert body["order"]["order_status"] == "pending"
