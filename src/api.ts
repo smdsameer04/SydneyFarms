@@ -43,7 +43,7 @@ const json=(method:string,data?:unknown):RequestInit=>({method,...(data===undefi
 
 export function toUiProduct(p:ApiProduct):UiProduct{
   const variants=p.variants?.filter(v=>v.active) || [];
-  const variant=(['anjeer-figs','dried-anjeer'].includes(p.slug)&&variants.find(v=>v.weight.replace(/\s/g,'').toLowerCase()==='1kg')) || variants[0] || p.variants?.[0];
+  const variant=(['anjeer-figs','fresh-anjeer','dried-anjeer'].includes(p.slug)&&variants.find(v=>v.weight.replace(/\s/g,'').toLowerCase()==='1kg')) || variants[0] || p.variants?.[0];
   return {...p,price:Number(variant?.price ?? p.price),desc:p.description,unit:variant?.weight ?? 'Standard',rating:Number(p.rating||0)};
 }
 export const api={

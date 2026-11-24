@@ -42,7 +42,7 @@ def _safe_category(value: str) -> str:
 
 
 def _validate_catalogue_product(payload: ProductInput) -> None:
-    fixed = {"anjeer-figs": Decimal("200.00"), "dried-anjeer": Decimal("900.00")}
+    fixed = {"anjeer-figs": Decimal("200.00"), "fresh-anjeer": Decimal("200.00"), "dried-anjeer": Decimal("900.00")}
     expected = fixed.get(payload.slug)
     if expected is None:
         return
@@ -53,7 +53,8 @@ def _validate_catalogue_product(payload: ProductInput) -> None:
 
 
 def _validate_catalogue_variant(product: Product, variant: ProductVariant) -> None:
-    expected = {"anjeer-figs": Decimal("200.00"), "dried-anjeer": Decimal("900.00")}.get(product.slug)
+    expected = {"anjeer-figs": Decimal("200.00"), "fresh-anjeer": Decimal("200.00"),
+                "dried-anjeer": Decimal("900.00")}.get(product.slug)
     if expected is None:
         return
     weight = variant.weight.strip().casefold().replace(" ", "")

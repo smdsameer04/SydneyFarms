@@ -41,6 +41,7 @@ def test_only_subtotals_above_2000_unlock_free_delivery(subtotal):
 
 def test_anjeer_must_be_in_whole_kilogram_units_and_serviceable():
     assert quote([item("anjeer-figs", "200", quantity=1)], "200").charge == Decimal("120.00")
+    assert quote([item("fresh-anjeer", "200", quantity=1)], "200").charge == Decimal("120.00")
     assert quote([item("dried-anjeer", "900", quantity=1)], "900").charge == Decimal("120.00")
     with pytest.raises(DeliveryRuleUnavailable, match="whole 1 kg"):
         quote([item("anjeer-figs", "100", weight="0.5 kg", quantity=1)], "100")
@@ -78,12 +79,15 @@ def test_admin_catalogue_rejects_an_jeer_price_or_half_kilo_variant(client, admi
     payload["price"] = 800
     payload["variants"] = [{"weight": "1 kg", "price": 800, "active": True}]
     assert client.post("/api/admin/products", headers=admin_headers, json=payload).status_code == 422
+    fresh = {**payload, "name": "Fresh Anjeer", "slug": "fresh-anjeer", "price": 200,
+             "variants": [{"weight": "500 g", "price": 100, "active": True}]}
+    assert client.post("/api/admin/products", headers=admin_headers, json=fresh).status_code == 422
 
 
 def test_cart_rejects_half_kilo_anjeer_and_keeps_server_price(client, customer_headers, db_session, monkeypatch):
     from app.models import Product, ProductVariant
 
-    product = Product(name="Fresh Anjeer", slug="anjeer-figs", description="Fresh figs", category="Fruits",
+    product = Product(name="Fresh Anjeer", slug="fresh-anjeer", description="Fresh figs", category="Fruits",
                       price=200, stock=0, image="", active=True)
     db_session.add(product)
     db_session.flush()

@@ -37,7 +37,10 @@ def seed_database(db: Session, *, catalog_only: bool = False) -> None:
             "anjeer-figs": "/products/fresh-anjeer.jpg",
             "dried-anjeer": "/products/dried-anjeer.jpg",
         }.get(slug, f"https://images.unsplash.com/{image_id}?auto=format&fit=crop&w=900&q=85")
-        existing = db.scalar(select(Product).where(Product.slug == slug))
+        existing_query = select(Product).where(Product.slug == slug)
+        if slug == "anjeer-figs":
+            existing_query = select(Product).where(Product.slug.in_(("anjeer-figs", "fresh-anjeer")))
+        existing = db.scalar(existing_query)
         if existing:
             # These owner-confirmed Anjeer prices supersede the earlier Fresh Anjeer
             # listing. Leave unrelated catalogue entries and historical order snapshots alone.

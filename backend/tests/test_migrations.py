@@ -50,7 +50,7 @@ def test_migration_history_has_one_head_and_ini_is_present():
 
     assert config.config_file_name
     assert len(scripts.get_heads()) == 1
-    assert scripts.get_current_head() == "d84f62a1b903"
+    assert scripts.get_current_head() == "a12b7c4d9e20"
 
 
 def test_upgrade_head_initializes_all_models_and_is_safe_to_retry(tmp_path, monkeypatch):
@@ -79,7 +79,7 @@ def test_upgrade_head_initializes_all_models_and_is_safe_to_retry(tmp_path, monk
         command.upgrade(config, "head")
         with engine.connect() as connection:
             assert connection.execute(text("SELECT name FROM categories WHERE id = 'keep-me'")).scalar_one() == "Vegetables"
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "d84f62a1b903"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "a12b7c4d9e20"
         engine.dispose()
     finally:
         get_settings.cache_clear()
@@ -100,23 +100,29 @@ def test_catalogue_migration_updates_existing_records_without_deleting_variants(
         with engine.begin() as connection:
             for product_id, slug, name, price in (
                 ("fresh-id", "anjeer-figs", "Fresh Anjeer", "200.00"),
+                ("fresh-legacy-id", "fresh-anjeer", "Fresh Anjeer (legacy slug)", "300.00"),
                 ("dried-id", "dried-anjeer", "Dried Anjeer", "1000.00"),
             ):
                 connection.execute(text("""INSERT INTO products (id,name,slug,description,category,price,stock,image,active)
                     VALUES (:id,:name,:slug,'Figs','Fruits',:price,0,'old-image',1)"""),
                     {"id": product_id, "name": name, "slug": slug, "price": price})
             connection.execute(text("""INSERT INTO product_variants (id,product_id,weight,price,stock,active)
-                VALUES ('fresh-half','fresh-id','0.5 kg',100,0,1), ('dried-half','dried-id','500 g',500,0,1),
+                VALUES ('fresh-half','fresh-id','0.5 kg',100,0,1), ('fresh-legacy-kilo','fresh-legacy-id','1 kg',300,0,1),
+                       ('dried-half','dried-id','500 g',500,0,1),
                        ('dried-kilo','dried-id','1 kg',1000,0,1)"""))
         command.upgrade(config, "head")
         with engine.connect() as connection:
             fresh = connection.execute(text("SELECT price,image FROM products WHERE id='fresh-id'")).one()
+            fresh_legacy = connection.execute(text("SELECT price,image FROM products WHERE id='fresh-legacy-id'")).one()
             dried = connection.execute(text("SELECT price,image FROM products WHERE id='dried-id'")).one()
             assert (float(fresh.price), fresh.image) == (200.0, "/products/fresh-anjeer.jpg")
+            assert (float(fresh_legacy.price), fresh_legacy.image) == (200.0, "/products/fresh-anjeer.jpg")
             assert (float(dried.price), dried.image) == (900.0, "/products/dried-anjeer.jpg")
             variants = connection.execute(text("SELECT id,product_id,weight,price,active FROM product_variants ORDER BY id")).all()
-            assert len(variants) == 4
+            assert len(variants) == 5
             assert next(row for row in variants if row.id == "fresh-half").active == 0
+            legacy_kilo = next(row for row in variants if row.id == "fresh-legacy-kilo")
+            assert legacy_kilo.active == 1 and float(legacy_kilo.price) == 200.0
             assert next(row for row in variants if row.id == "dried-half").active == 0
             dried_kilo = next(row for row in variants if row.id == "dried-kilo")
             assert dried_kilo.active == 1 and float(dried_kilo.price) == 900.0

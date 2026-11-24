@@ -46,7 +46,7 @@ def check_product_serviceability(slug: str, category: str, *, postal_code: str, 
     if country.strip().casefold() not in INDIA:
         raise DeliveryRuleUnavailable("Sydney Farms currently accepts delivery addresses in India only.")
     normalized_category = category.strip().casefold()
-    if slug == "anjeer-figs":
+    if slug in {"anjeer-figs", "fresh-anjeer"}:
         _pin_is_in(postal_code, settings.fresh_anjeer_serviceable_pin_codes, "Fresh Anjeer")
         return "Fresh Anjeer delivery is available for this configured serviceable PIN code."
     if slug == "dried-anjeer":
@@ -69,19 +69,20 @@ def calculate_delivery(items: list[DeliveryItem], *, subtotal: Decimal, country:
     if not items:
         return DeliveryQuote(ZERO)
     slugs = {item.slug for item in items}
-    has_fresh = "anjeer-figs" in slugs
+    fresh_slugs = {"anjeer-figs", "fresh-anjeer"}
+    has_fresh = bool(slugs & fresh_slugs)
     has_dried = "dried-anjeer" in slugs
     has_local = any(item.slug == "farm-fresh-milk" or item.category.strip().casefold() == "vegetables" for item in items)
     if has_local and (has_fresh or has_dried or len(items) > sum(
             1 for item in items if item.slug == "farm-fresh-milk" or item.category.strip().casefold() == "vegetables")):
         raise DeliveryRuleUnavailable("Delivery charges for mixed local and other products have not been finalized.")
-    if (has_fresh or has_dried) and any(item.slug not in {"anjeer-figs", "dried-anjeer"} for item in items):
+    if (has_fresh or has_dried) and any(item.slug not in fresh_slugs | {"dried-anjeer"} for item in items):
         raise DeliveryRuleUnavailable("Delivery charges for Anjeer combined with other products have not been finalized.")
 
     if has_fresh:
         if country.strip().casefold() not in INDIA:
             raise DeliveryRuleUnavailable("Fresh Anjeer delivery is currently available within India only.")
-        if any(not _is_one_kg(item.weight) for item in items if item.slug == "anjeer-figs"):
+        if any(not _is_one_kg(item.weight) for item in items if item.slug in fresh_slugs):
             raise DeliveryRuleUnavailable("Fresh Anjeer is sold in whole 1 kg units only.")
         _pin_is_in(postal_code, get_settings().fresh_anjeer_serviceable_pin_codes, "Fresh Anjeer")
     if has_dried:
