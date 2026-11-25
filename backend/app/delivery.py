@@ -31,27 +31,33 @@ class DeliveryItem:
 
 
 def _pin_is_in(pin: str, configured: list[str], label: str) -> None:
-    if not re.fullmatch(r"\d{6}", pin.strip()):
-        raise DeliveryRuleUnavailable("Enter a valid six-digit delivery PIN code.")
+    _validate_pin(pin)
     if not configured:
         raise DeliveryRuleUnavailable(f"{label} serviceability has not been configured yet.")
     if pin.strip() not in configured:
         raise DeliveryRuleUnavailable(f"Delivery is not currently confirmed for PIN code {pin.strip()}.")
 
 
+def _validate_pin(pin: str) -> str:
+    normalized = pin.strip()
+    if not re.fullmatch(r"\d{6}", normalized):
+        raise DeliveryRuleUnavailable("Enter a valid six-digit delivery PIN code.")
+    return normalized
+
+
 def check_product_serviceability(slug: str, category: str, *, postal_code: str, city: str = "",
                                  state: str = "", country: str = "India") -> str:
-    """Check only against explicitly configured serviceability data."""
+    """Check nationwide Anjeer delivery and configured local serviceability."""
     settings = get_settings()
     if country.strip().casefold() not in INDIA:
         raise DeliveryRuleUnavailable("Sydney Farms currently accepts delivery addresses in India only.")
     normalized_category = category.strip().casefold()
     if slug in {"anjeer-figs", "fresh-anjeer"}:
-        _pin_is_in(postal_code, settings.fresh_anjeer_serviceable_pin_codes, "Fresh Anjeer")
-        return "Fresh Anjeer delivery is available for this configured serviceable PIN code."
+        _validate_pin(postal_code)
+        return "Fresh Anjeer delivery is available across India."
     if slug == "dried-anjeer":
-        _pin_is_in(postal_code, settings.dried_anjeer_serviceable_pin_codes, "Dried Anjeer")
-        return "Dried Anjeer delivery is available for this configured courier PIN code."
+        _validate_pin(postal_code)
+        return "Dried Anjeer delivery is available across India."
     if slug == "farm-fresh-milk" or normalized_category == "vegetables":
         if city.strip().casefold() != "kurnool" or state.strip().casefold() not in {"andhra pradesh", "ap"}:
             raise DeliveryRuleUnavailable("Milk and Vegetables can be delivered only within Kurnool city.")
@@ -84,13 +90,13 @@ def calculate_delivery(items: list[DeliveryItem], *, subtotal: Decimal, country:
             raise DeliveryRuleUnavailable("Fresh Anjeer delivery is currently available within India only.")
         if any(not _is_one_kg(item.weight) for item in items if item.slug in fresh_slugs):
             raise DeliveryRuleUnavailable("Fresh Anjeer is sold in whole 1 kg units only.")
-        _pin_is_in(postal_code, get_settings().fresh_anjeer_serviceable_pin_codes, "Fresh Anjeer")
+        _validate_pin(postal_code)
     if has_dried:
         if country.strip().casefold() not in INDIA:
             raise DeliveryRuleUnavailable("Dried Anjeer delivery is currently available within India only.")
         if any(not _is_one_kg(item.weight) for item in items if item.slug == "dried-anjeer"):
             raise DeliveryRuleUnavailable("Dried Anjeer is sold in whole 1 kg units only.")
-        _pin_is_in(postal_code, get_settings().dried_anjeer_serviceable_pin_codes, "Dried Anjeer")
+        _validate_pin(postal_code)
     if has_local:
         for item in items:
             if item.slug == "farm-fresh-milk" or item.category.strip().casefold() == "vegetables":

@@ -4,7 +4,8 @@ from types import SimpleNamespace
 import pytest
 
 from app import delivery
-from app.delivery import DeliveryItem, DeliveryRuleUnavailable, calculate_delivery
+from app.delivery import (DeliveryItem, DeliveryRuleUnavailable, calculate_delivery,
+                          check_product_serviceability)
 from app.core.config import Settings
 
 
@@ -39,21 +40,38 @@ def test_only_subtotals_above_2000_unlock_free_delivery(subtotal):
     assert result.note == "Free delivery unlocked."
 
 
-def test_anjeer_must_be_in_whole_kilogram_units_and_serviceable():
+@pytest.mark.parametrize("slug", ["anjeer-figs", "fresh-anjeer", "dried-anjeer"])
+@pytest.mark.parametrize("pin", ["110001", "560001", "700001"])
+def test_anjeer_checker_and_checkout_allow_valid_indian_pins(slug, pin):
+    assert "available across India" in check_product_serviceability(
+        slug, "Fruits", postal_code=pin, country="India")
+    assert quote([item(slug, "900" if slug == "dried-anjeer" else "200")],
+                 "900" if slug == "dried-anjeer" else "200", pin=pin).charge == Decimal("120.00")
+
+
+@pytest.mark.parametrize("slug", ["anjeer-figs", "fresh-anjeer", "dried-anjeer"])
+def test_anjeer_requires_valid_six_digit_pin_for_checker_and_checkout(slug):
+    for pin in ("12345", "1234567", "12a456", ""):
+        with pytest.raises(DeliveryRuleUnavailable, match="valid six-digit"):
+            check_product_serviceability(slug, "Fruits", postal_code=pin)
+        with pytest.raises(DeliveryRuleUnavailable, match="valid six-digit"):
+            amount = "900" if slug == "dried-anjeer" else "200"
+            quote([item(slug, amount)], amount, pin=pin)
+
+
+def test_anjeer_remains_limited_to_whole_kilogram_units():
     assert quote([item("anjeer-figs", "200", quantity=1)], "200").charge == Decimal("120.00")
     assert quote([item("fresh-anjeer", "200", quantity=1)], "200").charge == Decimal("120.00")
     assert quote([item("dried-anjeer", "900", quantity=1)], "900").charge == Decimal("120.00")
     with pytest.raises(DeliveryRuleUnavailable, match="whole 1 kg"):
         quote([item("anjeer-figs", "100", weight="0.5 kg", quantity=1)], "100")
-    with pytest.raises(DeliveryRuleUnavailable, match="not currently confirmed"):
-        quote([item("dried-anjeer", "900")], "900", pin="999999")
 
 
-def test_serviceability_still_fails_closed_for_unconfigured_anjeer_pin(monkeypatch):
-    monkeypatch.setattr(delivery, "get_settings", lambda: SimpleNamespace(
-        fresh_anjeer_serviceable_pin_codes=[], dried_anjeer_serviceable_pin_codes=[], kurnool_city_pin_codes=[]))
-    with pytest.raises(DeliveryRuleUnavailable, match="not been configured"):
-        quote([item("dried-anjeer", "900")], "900")
+@pytest.mark.parametrize("pin", ["110001", "560001"])
+@pytest.mark.parametrize(("subtotal", "expected"), [("2000", "120.00"), ("2000.01", "0.00")])
+def test_anjeer_checkout_preserves_delivery_fee_rules_for_nationwide_pins(pin, subtotal, expected):
+    rows = [item("dried-anjeer", subtotal)]
+    assert quote(rows, subtotal, pin=pin).charge == Decimal(expected)
 
 
 def test_milk_and_vegetables_remain_limited_to_configured_kurnool_pins():
